@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$Version,
-    [string]$PyInstaller = "pyinstaller",
+    [string]$PyInstaller = "$PSScriptRoot\..\..\.venv\Scripts\pyinstaller.exe",
+    [string]$Python = "$PSScriptRoot\..\..\.venv\Scripts\python.exe",
     [string]$InnoSetupCompiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     [switch]$SkipBuild,
     [switch]$NoClean,
@@ -28,7 +29,7 @@ $AppPath = Join-Path $RepoRoot "AlphaCut.py"
 function Resolve-InRepoPath {
     param([Parameter(Mandatory)][string]$Path)
     $full = [System.IO.Path]::GetFullPath((Join-Path $RepoRoot $Path))
-    if ($full -ne $RepoRoot -and -not $full.StartsWith($RepoRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    if ($full -eq $RepoRoot -or -not $full.StartsWith($RepoRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing path outside repository: $full"
     }
     return $full
@@ -38,6 +39,9 @@ function Remove-InRepoItem {
     param([Parameter(Mandatory)][string]$Path)
     $full = Resolve-InRepoPath $Path
     if (Test-Path -LiteralPath $full) {
+        if ((Get-Item -LiteralPath $full -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing a linked build target: $full"
+        }
         Remove-Item -LiteralPath $full -Recurse -Force
     }
 }
@@ -47,7 +51,7 @@ function Invoke-Native {
         [Parameter(Mandatory)][string]$FilePath,
         [Parameter(Mandatory)][string[]]$Arguments
     )
-    Write-Host ("> {0} {1}" -f $FilePath, ($Arguments -join " "))
+    Write-Host ("Running {0}" -f (Split-Path -Leaf $FilePath))
     & $FilePath @Arguments
     if ($LASTEXITCODE -ne 0) {
         throw "$FilePath exited with code $LASTEXITCODE"
@@ -180,6 +184,13 @@ try {
     if ([string]::IsNullOrWhiteSpace($Version)) {
         $Version = Get-AlphaCutVersion
     }
+    if ($Version -ne (Get-AlphaCutVersion)) {
+        throw "Requested version does not match the application source."
+    }
+    if (-not (Test-Path -LiteralPath $InnoSetupCompiler)) {
+        $perUserCompiler = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
+        if (Test-Path -LiteralPath $perUserCompiler) { $InnoSetupCompiler = $perUserCompiler }
+    }
 
     $portableExe = Join-Path $DistDir "AlphaCut-windows.exe"
     $installerExe = Join-Path $InstallerDir "AlphaCut-Setup-$Version.exe"
@@ -202,6 +213,8 @@ try {
     }
 
     if (-not $SkipBuild.IsPresent) {
+        Invoke-Native $Python @("-m", "pytest", "-q")
+        Invoke-Native $Python @("packaging/collect_licenses.py")
         if (-not $NoClean.IsPresent) {
             Remove-InRepoItem "build"
             Remove-InRepoItem "dist\AlphaCut-windows.exe"

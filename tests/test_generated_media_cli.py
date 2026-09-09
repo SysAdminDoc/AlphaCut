@@ -100,6 +100,22 @@ def test_image_cli_writes_png_and_json_order(alphacut, capsys, tmp_path):
     _assert_order(events, 'start', 'done', 'complete')
 
 
+def test_exact_model_name_wins_over_prefix_matches(alphacut, capsys, tmp_path):
+    source = _make_image(tmp_path / 'source.png')
+    events = _run_json_cli(alphacut, capsys, ['-i', str(source), '-m', 'u2net'])
+    start = next(event for event in events if event.get('type') == 'start')
+    assert start['model'] == 'u2net (General Purpose)'
+
+
+@pytest.mark.parametrize('model', ['missing-model', 'birefnet-'])
+def test_unknown_or_ambiguous_model_fails_before_processing(alphacut, capsys, tmp_path, model):
+    source = _make_image(tmp_path / 'source.png')
+    events = _run_json_cli(alphacut, capsys, ['-i', str(source), '-m', model], expect_exit=1)
+    assert not (tmp_path / 'source_alphacut.png').exists()
+    assert _event_types(events)[-1] == 'failed'
+    assert not any(event.get('type') in {'start', 'done', 'complete'} for event in events)
+
+
 def test_video_cli_encodes_generated_fixture_and_json_order(alphacut, capsys, tmp_path):
     source = _make_video(alphacut, tmp_path / 'source.mp4')
     output = tmp_path / 'cutout.mp4'

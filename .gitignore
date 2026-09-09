@@ -25,3 +25,10 @@ AGENTS.md
 .ai/
 PROJECT_CONTEXT.md
 CONTINUATION_PROMPT.md
+
+# Published guides, notices and preserved review originals.
+!docs/**/*.md
+!assets/concepts/**/*.md
+!assets/concepts/**/*.spec
+!assets/concepts/**/requirements*.txt
+release/

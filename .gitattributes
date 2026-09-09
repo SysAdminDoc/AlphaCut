@@ -1,0 +1,6 @@
+# Keep generated JSON records portable across build environments.
+*.json text eol=lf
+
+# Retain exact historical bytes and upstream license text in evidence archives.
+assets/concepts/**/originals/** -text -diff
+docs/distribution/licenses/** -text -diff

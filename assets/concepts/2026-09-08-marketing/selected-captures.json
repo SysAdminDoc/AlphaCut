@@ -1,0 +1,22 @@
+{
+  "version": "1.6.14",
+  "method": "Actual installed executable on a private Windows desktop using Qt offscreen at 125 percent scale; real CPU inference, no compositing or result retouching",
+  "executableSha256": "ef5f0215f83ab95782877759a8afe68ccef2c08998bd263eee04c34388c3d90e",
+  "files": [
+    {
+      "source": "assets/concepts/2026-09-08-marketing/installed-r1/01-comparison.png",
+      "selected": "docs/images/01-comparison.png",
+      "sha256": "1bf6fbdf78ce9478875d28bae1247193763c23c5aa58535e5f492fe6398c5b30"
+    },
+    {
+      "source": "assets/concepts/2026-09-08-marketing/installed-r1/02-mask.png",
+      "selected": "docs/images/02-mask.png",
+      "sha256": "007b5322a3716835ce8b34986da85ae151305eaf234ab7f0cb4c4c48f454c444"
+    },
+    {
+      "source": "assets/concepts/2026-09-08-marketing/installed-r1/03-export.png",
+      "selected": "docs/images/03-export.png",
+      "sha256": "5f9e38ab05f6494e442efc1e5d4f43c2f38ddbcb23b4f2c7b48fad859dcb3ae8"
+    }
+  ]
+}

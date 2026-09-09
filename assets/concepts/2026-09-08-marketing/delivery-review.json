@@ -1,0 +1,50 @@
+{
+  "version": "1.6.14",
+  "reviewedAt": "2026-09-09T04:30:21.240Z",
+  "originalFiles": 33,
+  "originalHashesVerified": true,
+  "generatedOriginals": 3,
+  "generatedHashesVerified": true,
+  "conceptFiles": 141,
+  "reviewAndGeneratedPngs": 80,
+  "localLinksChecked": 15,
+  "testsPassed": 110,
+  "knownDependencyAdvisories": 0,
+  "dependencyPackagesChecked": 47,
+  "installedReview": {
+    "attempt": "installed-r2",
+    "installedReviewPassed": true,
+    "uninstallPassed": true,
+    "existingInstallOverwritten": false,
+    "privateDesktop": true,
+    "signature": "NotSigned",
+    "executableSha256": "ef5f0215f83ab95782877759a8afe68ccef2c08998bd263eee04c34388c3d90e",
+    "fileChecks": [
+      "README.md",
+      "LICENSE",
+      "models.json",
+      "assets/brand/alphacut.png",
+      "assets/brand/alphacut.ico",
+      "docs/GUIDE.md",
+      "docs/distribution/NOTICE.txt",
+      "docs/distribution/REBUILD.txt",
+      "docs/distribution/source-manifest.json",
+      "docs/images/01-comparison.png",
+      "docs/images/02-mask.png",
+      "docs/images/03-export.png"
+    ],
+    "version": "1.6.14",
+    "installerSha256": "c08e740656c7ce254fb97a9a5905f0466b5538bc3e4e3f8d06c98f1c7f88263a"
+  },
+  "readmeReview": "readme-review-r2/review.json",
+  "selectedArtwork": "direction-01-cut-planes.png",
+  "selectionReason": "Clear two-plane silhouette across small sizes; alternate frame becomes fragmented",
+  "limits": [
+    "Windows downloads are unsigned",
+    "CPU review only",
+    "Generated sample media; processing is real",
+    "Six low-resolution video frames do not establish temporal quality",
+    "No native picker, tray or startup update acceptance",
+    "No GPU, Docker or non-Windows acceptance"
+  ]
+}

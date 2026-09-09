@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest==9.1.1
+pyinstaller==6.22.2
+pyinstaller-hooks-contrib==2026.7
+pip-audit==2.10.1

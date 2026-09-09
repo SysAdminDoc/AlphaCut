@@ -1,0 +1,10 @@
+AlphaCut v1.6.14, first Windows build
+
+Rejected. The executable did not reach the review harness before its timeout.
+No product screenshots were produced. Two owned package processes remained and
+were terminated after their exact executable paths were checked.
+Executable SHA256: 4128166fc8d54522f25381d7a1eced619dfd6e829296f1d410dfdced53a38fa5
+
+This attempt used the Qt offscreen backend but did not yet isolate native
+bootloader dialogs on a private Windows desktop. All later packaged checks use
+both isolation layers. No active-screen input was used.

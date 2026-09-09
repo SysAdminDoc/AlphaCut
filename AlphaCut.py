@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """
-AlphaCut v1.6.13 — AI Video Background Removal
-Direct ONNX inference. No rembg dependency. Fully turnkey.
+AlphaCut v1.6.14: AI Video Background Removal
+Direct ONNX inference with local mask editing and compositing.
 
-Dependencies: PyQt6, numpy, Pillow, onnxruntime, scipy (auto-installed)
+Dependencies: PyQt6, numpy, Pillow, onnxruntime, scipy (install with requirements.txt)
 External: FFmpeg (must be on PATH)
 
-MIT License — Copyright (c) 2025-2026 SysAdminDoc
+MIT License: Copyright (c) 2025-2026 SysAdminDoc
 https://github.com/SysAdminDoc/AlphaCut
 """
 
 import multiprocessing
 multiprocessing.freeze_support()
 
-__version__ = "1.6.13"
+__version__ = "1.6.14"
 
-import sys, os, subprocess, shutil, json, tempfile, time, traceback, glob, base64, argparse, hashlib
+import sys, os, subprocess, shutil, json, tempfile, time, traceback, glob, argparse, hashlib
 import threading, queue
 import urllib.request, urllib.error
 from collections import deque
@@ -37,41 +37,24 @@ def _exception_handler(exc_type, exc_value, exc_tb):
     if sys.platform == 'win32':
         try:
             import ctypes
-            ctypes.windll.user32.MessageBoxW(0, f"Crash log: {crash_file}\n\n{msg[:800]}", "AlphaCut — Fatal Error", 0x10)
+            ctypes.windll.user32.MessageBoxW(0, f"Crash log: {crash_file}\n\n{msg[:800]}", "AlphaCut: Fatal Error", 0x10)
         except Exception:
             pass
     print(msg, file=sys.stderr)
     os._exit(1)
 
-sys.excepthook = _exception_handler
+if os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
+    sys.excepthook = _exception_handler
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # BOOTSTRAP
 # ═══════════════════════════════════════════════════════════════════════════════
-def _is_frozen():
-    return getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")
-
-def _pip_install(package, verbose=False):
-    if _is_frozen():
-        return False
-    for flags in [[], ['--user'], ['--break-system-packages']]:
-        try:
-            cmd = [sys.executable, '-m', 'pip', 'install', package] + flags
-            if not verbose:
-                cmd.append('-q')
-            subprocess.check_call(cmd,
-                stdout=None if verbose else subprocess.DEVNULL,
-                stderr=None if verbose else subprocess.PIPE)
-            return True
-        except subprocess.CalledProcessError:
-            continue
-    return False
 
 
 def _is_cli_mode():
     """Detect CLI/pipe mode from sys.argv before full arg parsing."""
-    flags = ['-i', '--input', '--pipe', '--watch-folder', '--version', '--runtime-info']
+    flags = ['-i', '--input', '--pipe', '--watch-folder', '--version', '--runtime-info', '-h', '--help']
     return any(arg == flag or arg.startswith(flag + '=') for arg in sys.argv for flag in flags)
 
 _CLI_MODE = _is_cli_mode()
@@ -178,47 +161,28 @@ def _format_runtime_diagnostics(diagnostics=None, include_notes=True):
 
 
 def _bootstrap():
-    if sys.version_info < (3, 9):
-        print("Python 3.9+ required"); sys.exit(1)
-    try:
-        import pip
-    except ImportError:
-        subprocess.check_call([sys.executable, '-m', 'ensurepip', '--default-pip'])
+    """Validate the installed environment without changing it at startup."""
+    if sys.version_info < (3, 12):
+        print("Python 3.12+ required", file=sys.stderr)
+        sys.exit(1)
     deps = [('PIL', 'Pillow'), ('numpy', 'numpy'),
             ('scipy', 'scipy'), ('onnxruntime', 'onnxruntime')]
     if not _CLI_MODE:
         deps.insert(0, ('PyQt6', 'PyQt6'))
-    import importlib
-    try:
-        __import__('onnxruntime')
-    except (ImportError, ModuleNotFoundError):
-        for c in ['onnxruntime-gpu', 'onnxruntime-directml']:
-            subprocess.run([sys.executable, '-m', 'pip', 'uninstall', '-y', c],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    missing = []
     for mod, pkg in deps:
         try:
             __import__(mod)
-        except (ImportError, ModuleNotFoundError):
-            print(f"Installing {pkg}...")
-            if not _pip_install(pkg, verbose=True):
-                print(f"Failed to install {pkg}."); sys.exit(1)
-            importlib.invalidate_caches()
-            import site; site.main()
-            for key in list(sys.modules.keys()):
-                if key == mod or key.startswith(mod + '.'):
-                    del sys.modules[key]
-            try:
-                __import__(mod)
-            except (ImportError, ModuleNotFoundError) as e:
-                verify = subprocess.run(
-                    [sys.executable, '-c', f'import {mod}; print("ok")'],
-                    capture_output=True, text=True, timeout=30)
-                if verify.returncode == 0 and 'ok' in verify.stdout:
-                    print(f"{pkg} installed. Restart IDE and re-run.")
-                    try: os.execv(sys.executable, [sys.executable] + sys.argv)
-                    except Exception: pass
-                    sys.exit(0)
-                print(f"{pkg} cannot import: {e}"); sys.exit(1)
+        except (ImportError, OSError) as error:
+            missing.append(f"{pkg}: {error}")
+    if missing:
+        print("Required dependencies could not load:\n" + "\n".join(missing), file=sys.stderr)
+        if getattr(sys, 'frozen', False):
+            print("Reinstall the complete AlphaCut Windows download. No packages were changed.", file=sys.stderr)
+        else:
+            profile = 'requirements-cli.txt' if _CLI_MODE else 'requirements.txt'
+            print(f"Install the documented environment with: python -m pip install -r {profile}", file=sys.stderr)
+        sys.exit(1)
     import onnxruntime as ort
     ort.set_default_logger_severity(3)
     diagnostics = _runtime_diagnostics(ort.get_available_providers(), ort.__version__)
@@ -270,7 +234,7 @@ except ImportError:
         def __getattr__(self, name): return type(self)()
         def __call__(self, *a, **kw): return self
     class QThread:
-        """Stub QThread for CLI mode — runs synchronously."""
+        """Stub QThread for CLI mode: runs synchronously."""
         def __init__(self, parent=None): pass
         def start(self): self.run()
         def isRunning(self): return False
@@ -358,7 +322,7 @@ def _load_model_registry():
             _log_warning(f"Model registry load failed: {e}")
             raise
     return {
-        "u2net_human_seg (People — Recommended)": {
+        "u2net_human_seg (People)": {
             "file": "u2net_human_seg.onnx", "url": f"{MODEL_BASE}/u2net_human_seg.onnx",
             "size": (320, 320), "mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225), "sigmoid": False,
             "sha256": "01eb6a29a5c4d8edb30b56adad9bb3a2a0535338e480724a213e0acfd2d1c73c",
@@ -368,17 +332,17 @@ def _load_model_registry():
             "size": (320, 320), "mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225), "sigmoid": False,
             "sha256": "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
         },
-        "u2netp (Lightweight — Fastest)": {
+        "u2netp (Lightweight)": {
             "file": "u2netp.onnx", "url": f"{MODEL_BASE}/u2netp.onnx",
             "size": (320, 320), "mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225), "sigmoid": False,
             "sha256": "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8",
         },
-        "silueta (People — Lightweight)": {
+        "silueta (People: Lightweight)": {
             "file": "silueta.onnx", "url": f"{MODEL_BASE}/silueta.onnx",
             "size": (320, 320), "mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225), "sigmoid": False,
             "sha256": "75da6c8d2f8096ec743d071951be73b4a8bc7b3e51d9a6625d63644f90ffeedb",
         },
-        "isnet-general-use (General — High Quality)": {
+        "isnet-general-use (General: High Quality)": {
             "file": "isnet-general-use.onnx", "url": f"{MODEL_BASE}/isnet-general-use.onnx",
             "size": (1024, 1024), "mean": (0.5, 0.5, 0.5), "std": (1.0, 1.0, 1.0), "sigmoid": False,
             "sha256": "60920e99c45464f2ba57bee2ad08c919a52bbf852739e96947fbb4358c0d964a",
@@ -388,12 +352,12 @@ def _load_model_registry():
             "size": (1024, 1024), "mean": (0.5, 0.5, 0.5), "std": (1.0, 1.0, 1.0), "sigmoid": False,
             "sha256": "f15622d853e8260172812b657053460e20806f04b9e05147d49af7bed31a6e99",
         },
-        "BiRefNet-general (Best Quality — Slow)": {
+        "BiRefNet-general (General)": {
             "file": "birefnet-general.onnx", "url": f"{MODEL_BASE}/BiRefNet-general-epoch_244.onnx",
             "size": (1024, 1024), "mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225), "sigmoid": True,
             "sha256": "58f621f00f5d756097615970a88a791584600dcf7c45b18a0a6267535a1ebd3c",
         },
-        "BiRefNet-portrait (Portraits — High Quality)": {
+        "BiRefNet-portrait (Portraits: High Quality)": {
             "file": "birefnet-portrait.onnx", "url": f"{MODEL_BASE}/BiRefNet-portrait-epoch_150.onnx",
             "size": (1024, 1024), "mean": (0.485, 0.456, 0.406), "std": (0.229, 0.224, 0.225), "sigmoid": True,
             "sha256": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99",
@@ -403,16 +367,16 @@ def _load_model_registry():
 MODELS = _load_model_registry()
 
 OUTPUT_FORMATS = {
-    "MP4 H.264 (.mp4) — Smallest": "mp4",
-    "MP4 H.265/HEVC (.mp4) — Better Quality": "hevc",
-    "MP4 AV1 (.mp4) — Best Compression": "av1",
+    "MP4 H.264 (.mp4): Smallest": "mp4",
+    "MP4 H.265/HEVC (.mp4): Better Quality": "hevc",
+    "MP4 AV1 (.mp4): Best Compression": "av1",
     "WebM VP9 + Alpha (.webm)": "webm",
-    "Animated WebP (.webp) — Short Clips": "webp_anim",
-    "Animated GIF (.gif) — Web Compatible": "gif_anim",
+    "Animated WebP (.webp): Short Clips": "webp_anim",
+    "Animated GIF (.gif): Web Compatible": "gif_anim",
     "MP4 + Green Screen (.mp4)": "greenscreen",
     "ProRes 4444 + Alpha (.mov)": "prores",
-    "Matte Only — Grayscale (.mov)": "matte",
-    "FG + Alpha Pair (.mp4) — NLE Import": "fg_alpha",
+    "Matte Only: Grayscale (.mov)": "matte",
+    "FG + Alpha Pair (.mp4): NLE Import": "fg_alpha",
     "PNG Image Sequence": "png_seq",
 }
 
@@ -441,22 +405,22 @@ WATCH_STATE_FILENAME = ".alphacut-watch-state.json"
 
 BG_COLORS = {
     "None (Transparent)": None,
-    "Solid — Black": (0, 0, 0),
-    "Solid — White": (255, 255, 255),
-    "Solid — Green (#00FF00)": (0, 255, 0),
-    "Solid — Blue (#0000FF)": (0, 0, 255),
-    "Solid — Gray (#808080)": (128, 128, 128),
+    "Solid: Black": (0, 0, 0),
+    "Solid: White": (255, 255, 255),
+    "Solid: Green (#00FF00)": (0, 255, 0),
+    "Solid: Blue (#0000FF)": (0, 0, 255),
+    "Solid: Gray (#808080)": (128, 128, 128),
     "Custom Color...": "custom",
     "Image File...": "image",
 }
 
 BG_COLOR_LOCALE_KEYS = {
     "None (Transparent)": "transparent",
-    "Solid — Black": "black",
-    "Solid — White": "white",
-    "Solid — Green (#00FF00)": "green",
-    "Solid — Blue (#0000FF)": "blue",
-    "Solid — Gray (#808080)": "gray",
+    "Solid: Black": "black",
+    "Solid: White": "white",
+    "Solid: Green (#00FF00)": "green",
+    "Solid: Blue (#0000FF)": "blue",
+    "Solid: Gray (#808080)": "gray",
     "Custom Color...": "custom",
     "Image File...": "image",
 }
@@ -464,7 +428,7 @@ BG_COLOR_LOCALE_KEYS = {
 SMART_PRESETS = {
     "Person talking to camera": 0, "Full body / movement": 3,
     "General object / product": 1, "Anime / illustration": 5,
-    "Best quality (slow)": 6,
+    "Detailed cutout": 6,
 }
 
 SMART_PRESET_LOCALE_KEYS = {
@@ -472,7 +436,7 @@ SMART_PRESET_LOCALE_KEYS = {
     "Full body / movement": "full_body",
     "General object / product": "general_object",
     "Anime / illustration": "anime",
-    "Best quality (slow)": "best_quality",
+    "Detailed cutout": "best_quality",
 }
 
 # Auto-naming tokens: {name} {model} {format} {date} {time}
@@ -563,19 +527,9 @@ def _trf(key, default, **kwargs):
 
 _load_locale()
 
-_ICON_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAA3ElEQVQ4y62TsQ3CQBBE"
-    "3xgkJKRuABqgAUqgFCqgBNcBFXwdUAIl0AAhEQnJcTBCPp+NhMRKq9Xu7OzO7kn/"
-    "lKTVRAdJG0kv7W0nqcW10yxEkLQ4BNyjDh4lXUq6TwB2ktYlAzNgDwwS45Gkc2AJ"
-    "TIEycBMZ2EbuWsZOXgCcAHfAE/D8A3gNPAInwDYBsIvcycfiCNiHECYZwAvwlAAo"
-    "EkJwUlmSpnx7VsATcA+sAW/AB3AFjIFvyakK0JZ0QZT4PkmqJb0De2BH/N0K8E0p"
-    "BU4l9a2XfwHmM0EkHfcePgAAAABJRU5ErkJggg=="
-)
-
 def get_app_icon():
-    data = base64.b64decode(_ICON_B64)
-    px = QPixmap(); px.loadFromData(data)
-    return QIcon(px)
+    return QIcon(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              'assets', 'brand', 'alphacut.ico'))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -890,14 +844,14 @@ def reveal_in_explorer(path):
 # ═══════════════════════════════════════════════════════════════════════════════
 DARK_STYLE = """
 * { font-family: 'Segoe UI', 'Inter', system-ui, sans-serif; }
-QMainWindow { background-color: #0d0f14; }
 QWidget { background-color: transparent; color: #c8ccd4; }
+QMainWindow, QMenuBar { background-color: #0d0f14; }
 QGroupBox {
     background-color: #13161d; border: 1px solid #1e2230; border-radius: 10px;
     margin-top: 1em; padding: 14px 10px 8px 10px;
     font-weight: 600; font-size: 11px; color: #6e7a94;
 }
-QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #555d73; letter-spacing: 1px; }
+QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color: #9ca6bd; letter-spacing: 1px; }
 QPushButton {
     background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #6c5ce7, stop:1 #a855f7);
     color: #fff; border: none; padding: 7px 20px; border-radius: 8px; font-weight: 700; font-size: 12px;
@@ -914,7 +868,7 @@ QComboBox {
     border-radius: 8px; padding: 5px 10px; font-size: 12px; min-height: 18px;
 }
 QComboBox::drop-down { border: none; width: 30px; }
-QComboBox::down-arrow { image: none; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 6px solid #6e7a94; margin-right: 10px; }
+QComboBox::down-arrow { image: url("__UI_ASSETS__/chevron-down.svg"); width: 12px; height: 12px; }
 QComboBox QAbstractItemView { background-color: #13161d; color: #c8ccd4; border: 1px solid #2a2e40; selection-background-color: #6c5ce7; selection-color: #fff; padding: 4px; outline: none; }
 QProgressBar {
     background-color: #13161d; border: 1px solid #1e2230; border-radius: 6px;
@@ -922,18 +876,20 @@ QProgressBar {
 }
 QProgressBar::chunk { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #6c5ce7, stop:1 #a855f7); border-radius: 5px; }
 QTextEdit {
-    background-color: #0a0c10; color: #5a6275; border: 1px solid #1a1d28; border-radius: 8px; padding: 8px;
+    background-color: #0a0c10; color: #9ca6bd; border: 1px solid #1a1d28; border-radius: 8px; padding: 8px;
     font-family: 'Cascadia Code', 'Consolas', monospace; font-size: 11px; selection-background-color: #6c5ce7;
 }
 QLabel { color: #8b92a5; font-size: 12px; }
 QLabel#title { color: #e2e5ed; font-size: 18px; font-weight: 800; }
-QLabel#subtitle { color: #4a5168; font-size: 12px; font-weight: 500; }
+QLabel#subtitle { color: #9ca6bd; font-size: 12px; font-weight: 500; }
 QLabel#statValue { color: #e2e5ed; font-size: 13px; font-weight: 700; }
-QLabel#statLabel { color: #4a5168; font-size: 9px; font-weight: 600; letter-spacing: 1px; }
+QLabel#statLabel { color: #9ca6bd; font-size: 10px; font-weight: 600; letter-spacing: 1px; }
 QLabel#accent { color: #a855f7; font-weight: 700; }
-QLabel#sliderVal { color: #6c5ce7; font-weight: 700; font-size: 12px; min-width: 30px; }
+QLabel#sliderVal { color: #a99aff; font-weight: 700; font-size: 12px; min-width: 30px; }
 QSpinBox { background-color: #13161d; color: #c8ccd4; border: 1px solid #1e2230; border-radius: 6px; padding: 4px 8px; }
 QSpinBox::up-button, QSpinBox::down-button { background: #1a1e2e; border: none; width: 20px; }
+QSpinBox::up-arrow { image: url("__UI_ASSETS__/chevron-up.svg"); width: 10px; height: 8px; }
+QSpinBox::down-arrow { image: url("__UI_ASSETS__/chevron-down.svg"); width: 10px; height: 8px; }
 QSlider::groove:horizontal { background: #1a1d28; height: 4px; border-radius: 2px; }
 QSlider::handle:horizontal { background: #6c5ce7; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }
 QSlider::handle:horizontal:hover { background: #7c6cf7; }
@@ -959,6 +915,8 @@ QLineEdit { background-color: #13161d; color: #c8ccd4; border: 1px solid #1e2230
 # ═══════════════════════════════════════════════════════════════════════════════
 # AI ENGINE
 # ═══════════════════════════════════════════════════════════════════════════════
+DARK_STYLE = DARK_STYLE.replace('__UI_ASSETS__', os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), 'assets', 'ui').replace('\\', '/'))
 def _compute_sha256(path):
     """Return the hex SHA-256 digest of the file at *path*."""
     h = hashlib.sha256()
@@ -1147,7 +1105,7 @@ class AlphaCutEngine:
 
     @staticmethod
     def invert_mask(mask):
-        """Invert a grayscale mask — swaps subject and background."""
+        """Invert a grayscale mask: swaps subject and background."""
         arr = np.array(mask, dtype=np.uint8)
         return Image.fromarray(255 - arr, 'L')
 
@@ -1638,7 +1596,7 @@ def suggest_resolution(video_info, model_key):
 
     # If video is already at or below model input, no downscale needed
     if max(w, h) <= model_size:
-        return 0, f"Video is {w}x{h}, model input is {model_size}px — no downscale needed"
+        return 0, f"Video is {w}x{h}, model input is {model_size}px: no downscale needed"
 
     # Suggested tiers based on model input size
     # For 320px models: 1080p is the sweet spot; higher res wastes memory with no quality gain
@@ -1662,12 +1620,12 @@ def suggest_resolution(video_info, model_key):
     sw, sh = int(w * ratio), int(h * ratio)
     est_ram_per_frame = sw * sh * 4 * 3 / (1024 * 1024)  # RGBA * 3 copies
     msg = (f"Video is {w}x{h}, model input is {model_size}px. "
-           f"Suggest {suggested}px ({sw}x{sh}) — saves ~{est_ram_per_frame:.0f} MB/frame RAM")
+           f"Suggest {suggested}px ({sw}x{sh}): saves ~{est_ram_per_frame:.0f} MB/frame RAM")
     return suggested, msg
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# PROCESSING WORKER (single video) — Pipelined I/O
+# PROCESSING WORKER (single video): Pipelined I/O
 # ═══════════════════════════════════════════════════════════════════════════════
 class ProcessingWorker(QThread):
     progress = pyqtSignal(int)
@@ -1743,7 +1701,7 @@ class ProcessingWorker(QThread):
         if mem['ram_pct'] > 0:
             self.log.emit(f"RAM: {mem['ram_used_mb']:.0f}/{mem['ram_total_mb']:.0f} MB ({mem['ram_pct']:.0f}%)")
             if mem['ram_pct'] > 85:
-                self.log.emit("WARNING: High memory usage — consider lowering resolution")
+                self.log.emit("WARNING: High memory usage: consider lowering resolution")
 
         tmp_dir = tempfile.mkdtemp(prefix='alphacut_')
         frames_in = os.path.join(tmp_dir, 'in'); frames_out = os.path.join(tmp_dir, 'out')
@@ -2195,7 +2153,7 @@ class ProcessingWorker(QThread):
             if not _check_animation_memory_budget(tiff_files, "Animated WebP"):
                 return None
             if n > 300:
-                self.log.emit(f"INFO: Animated WebP with {n} frames — large clips may use significant RAM. Consider WebM VP9+Alpha for videos > 10s.")
+                self.log.emit(f"INFO: Animated WebP with {n} frames: large clips may use significant RAM. Consider WebM VP9+Alpha for videos > 10s.")
             self.status.emit("Building animated WebP...")
             frames_pil = []
             for i, f in enumerate(tiff_files):
@@ -2228,7 +2186,7 @@ class ProcessingWorker(QThread):
             if not _check_animation_memory_budget(tiff_files, "Animated GIF"):
                 return None
             if n > 150:
-                self.log.emit(f"INFO: Animated GIF with {n} frames — GIF is limited to 256 colours; consider WebM VP9+Alpha for longer clips.")
+                self.log.emit(f"INFO: Animated GIF with {n} frames: GIF is limited to 256 colours; consider WebM VP9+Alpha for longer clips.")
             self.status.emit("Building animated GIF...")
             frames_gif = []
             for i, f in enumerate(tiff_files):
@@ -2365,7 +2323,7 @@ class ProcessingWorker(QThread):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# BATCH WORKER — sequential queue of ProcessingWorkers
+# BATCH WORKER: sequential queue of ProcessingWorkers
 # ═══════════════════════════════════════════════════════════════════════════════
 def _batch_error_summary(message, limit=90):
     """Return a compact first-line batch error for table display."""
@@ -2479,7 +2437,7 @@ class BatchWorker(QThread):
 # CHROMA KEY WORKER
 # ═══════════════════════════════════════════════════════════════════════════════
 class ChromaKeyWorker(QThread):
-    """FFmpeg-based chroma-key removal — faster than AI for solid-colour backgrounds."""
+    """FFmpeg-based chroma-key removal: faster than AI for solid-colour backgrounds."""
     progress = pyqtSignal(int)
     status   = pyqtSignal(str)
     log      = pyqtSignal(str)
@@ -2798,7 +2756,7 @@ class PreviewFrameWorker(QThread):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# IMAGE PROCESS WORKER — single-image background removal
+# IMAGE PROCESS WORKER: single-image background removal
 # ═══════════════════════════════════════════════════════════════════════════════
 class ImageProcessWorker(QThread):
     progress = pyqtSignal(int)
@@ -2895,7 +2853,7 @@ class ImageProcessWorker(QThread):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# BENCHMARK WORKER — estimate processing time from N sample frames
+# BENCHMARK WORKER: estimate processing time from N sample frames
 # ═══════════════════════════════════════════════════════════════════════════════
 class BenchmarkWorker(QThread):
     result = pyqtSignal(dict)   # {fps, eta_sec, eta_str, frames_tested, total_frames, ram_pct}
@@ -3001,7 +2959,7 @@ class BenchmarkWorker(QThread):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# MODEL DOWNLOAD WORKER — cancellable download with progress signals
+# MODEL DOWNLOAD WORKER: cancellable download with progress signals
 # ═══════════════════════════════════════════════════════════════════════════════
 class QuickPreviewWorker(QThread):
     progress = pyqtSignal(int)
@@ -3759,7 +3717,7 @@ class AboutDialog(QDialog):
         ver.setAlignment(Qt.AlignmentFlag.AlignCenter); lay.addWidget(ver)
 
         # Description
-        desc = QLabel(_tr("about.description", "AI-powered video background removal.\nDirect ONNX inference. Fully turnkey."))
+        desc = QLabel(_tr("about.description", "Local image and video background removal.\nONNX inference with mask editing and compositing."))
         desc.setAlignment(Qt.AlignmentFlag.AlignCenter); desc.setWordWrap(True); lay.addWidget(desc)
 
         # System info
@@ -3782,7 +3740,10 @@ class AboutDialog(QDialog):
         lay.addLayout(links_row)
 
         # Credits
-        credits = QLabel(_tr("about.credits", "MIT License | SysAdminDoc"))
+        credits = QLabel('AlphaCut source: MIT. PyQt6: GPLv3. Qt: LGPLv3.\n'
+                         f'<a href="https://github.com/{GITHUB_REPO}/blob/main/docs/distribution/NOTICE.txt">'
+                         'Licenses and corresponding source</a>')
+        credits.setOpenExternalLinks(True)
         credits.setObjectName("subtitle"); credits.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(credits)
         lay.addStretch()
@@ -4032,6 +3993,7 @@ class AlphaCutWindow(QMainWindow):
         self.combo_fmt.currentIndexChanged.connect(self._format_changed); sl.addWidget(self.combo_fmt)
         self.lbl_estimate = QLabel(""); self.lbl_estimate.setObjectName("subtitle"); sl.addWidget(self.lbl_estimate)
         w_qual, self.sl_quality, self.lbl_quality = make_slider(_tr("label.quality", "Quality"), 0, 100, 70, "%"); sl.addWidget(w_qual)
+        self.quality_control = w_qual
         row = QHBoxLayout(); row.addWidget(QLabel(_tr("label.max_resolution", "Max Resolution")))
         self.spin_res = QSpinBox(); self.spin_res.setRange(0, 7680); self.spin_res.setSingleStep(240)
         self.spin_res.setValue(0); self.spin_res.setSpecialValueText("Original"); self.spin_res.setSuffix("px")
@@ -4040,8 +4002,8 @@ class AlphaCutWindow(QMainWindow):
         self.spin_gpu = QSpinBox(); self.spin_gpu.setRange(-1, 16); self.spin_gpu.setValue(-1)
         self.spin_gpu.setSpecialValueText("Auto")
         gpu_row.addWidget(self.spin_gpu); sl.addLayout(gpu_row)
-        self.chk_fp16 = QCheckBox(_tr("chk.fp16", "FP16 inference (GPU speedup)"))
-        self.chk_fp16.setToolTip(_tr("tip.fp16", "Use half-precision floating point on GPU — ~2x faster, minimal quality loss"))
+        self.chk_fp16 = QCheckBox(_tr("chk.fp16", "FP16 inference (GPU)"))
+        self.chk_fp16.setToolTip(_tr("tip.fp16", "Use half precision when supported. Compare output quality on your hardware."))
         sl.addWidget(self.chk_fp16)
         self.chk_audio = QCheckBox(_tr("chk.keep_audio", "Keep original audio")); self.chk_audio.setChecked(True); sl.addWidget(self.chk_audio)
 
@@ -4110,8 +4072,12 @@ class AlphaCutWindow(QMainWindow):
         ll.addWidget(self.lbl_res_suggest)
 
         # Actions
+        action_panel = QWidget()
+        action_layout = QVBoxLayout(action_panel)
+        action_layout.setContentsMargins(0, 6, 0, 0)
+        action_layout.setSpacing(6)
         act_row = QHBoxLayout(); act_row.setSpacing(4)
-        self.btn_preview = QPushButton(_tr("btn.preview", "Preview (Ctrl+P)")); self.btn_preview.setObjectName("secondary")
+        self.btn_preview = QPushButton(_tr("btn.preview", "Preview")); self.btn_preview.setObjectName("secondary")
         self.btn_preview.setAccessibleName(_tr("access.preview_frame", "Preview current frame"))
         self.btn_preview.setEnabled(False); self.btn_preview.setMinimumHeight(30)
         self.btn_preview.setShortcut(QKeySequence("Ctrl+P"))
@@ -4124,16 +4090,16 @@ class AlphaCutWindow(QMainWindow):
         self.btn_benchmark.setAccessibleName(_tr("access.benchmark", "Benchmark processing speed"))
         self.btn_benchmark.setEnabled(False); self.btn_benchmark.setMinimumHeight(30)
         self.btn_benchmark.clicked.connect(self._run_benchmark); act_row.addWidget(self.btn_benchmark)
-        ll.addLayout(act_row)
-        self.btn_start = QPushButton(_tr("btn.start", "Start Processing (Ctrl+Enter)")); self.btn_start.setEnabled(False)
+        action_layout.addLayout(act_row)
+        self.btn_start = QPushButton(_tr("btn.start", "Start Processing")); self.btn_start.setEnabled(False)
         self.btn_start.setAccessibleName(_tr("access.start_processing", "Start processing"))
         self.btn_start.setMinimumHeight(36); self.btn_start.setStyleSheet("font-size: 13px;")
         self.btn_start.setShortcut(QKeySequence("Ctrl+Return"))
-        self.btn_start.clicked.connect(self._start); ll.addWidget(self.btn_start)
+        self.btn_start.clicked.connect(self._start); action_layout.addWidget(self.btn_start)
         self.btn_cancel = QPushButton(_tr("btn.cancel", "Cancel")); self.btn_cancel.setObjectName("danger")
         self.btn_cancel.setAccessibleName(_tr("access.cancel_processing", "Cancel processing"))
         self.btn_cancel.setShortcut(QKeySequence("Escape"))
-        self.btn_cancel.setVisible(False); self.btn_cancel.clicked.connect(self._cancel); ll.addWidget(self.btn_cancel)
+        self.btn_cancel.setVisible(False); self.btn_cancel.clicked.connect(self._cancel); action_layout.addWidget(self.btn_cancel)
 
         # Output actions
         out_row = QHBoxLayout()
@@ -4149,7 +4115,7 @@ class AlphaCutWindow(QMainWindow):
         self.btn_drag_out.setObjectName("small"); self.btn_drag_out.setVisible(False)
         self.btn_drag_out.setAccessibleName(_tr("access.drag_output", "Drag output file to another application"))
         out_row.addWidget(self.btn_drag_out)
-        ll.addLayout(out_row)
+        action_layout.addLayout(out_row)
         ll.addStretch()
 
         # ── RIGHT PANEL ──
@@ -4158,7 +4124,7 @@ class AlphaCutWindow(QMainWindow):
         grp_prev = QGroupBox(_tr("group.preview", "PREVIEW")); pl = QVBoxLayout(grp_prev)
         self.preview = SplitPreviewWidget()
         self.preview.edits_changed.connect(self._sync_edit_summary)
-        pl.addWidget(self.preview)
+        pl.addWidget(self.preview, stretch=1)
         view_row = QHBoxLayout(); view_row.addWidget(QLabel(_tr("label.view", "View")))
         self.combo_preview_view = QComboBox()
         self.combo_preview_view.addItem(_tr("preview_mode.compare", "Compare"), "compare")
@@ -4204,6 +4170,7 @@ class AlphaCutWindow(QMainWindow):
         self.lbl_mask_quality.setWordWrap(True)
         self.lbl_mask_quality.setAccessibleName(_tr("access.mask_quality", "Mask quality summary"))
         pl.addWidget(self.lbl_mask_quality)
+        grp_prev.setMinimumHeight(370)
         self._preview_tool_changed(0)
         rl.addWidget(grp_prev, stretch=3)
 
@@ -4234,7 +4201,7 @@ class AlphaCutWindow(QMainWindow):
         self.log_view = QTextEdit(); self.log_view.setReadOnly(True); self.log_view.setMaximumHeight(130)
         lgl.addWidget(self.log_view); rl.addWidget(grp_log, stretch=1)
 
-        # Accessibility — name interactive widgets for screen readers
+        # Accessibility: name interactive widgets for screen readers
         self.combo_smart.setAccessibleName("Processing preset")
         self.combo_model.setAccessibleName("AI model")
         self.combo_fmt.setAccessibleName("Output format")
@@ -4268,7 +4235,7 @@ class AlphaCutWindow(QMainWindow):
         self.job_table.setAccessibleName("Batch job queue")
         self.thumb_grid.setAccessibleName("Batch thumbnail grid")
 
-        # Prevent scroll-wheel from changing settings — requires click-to-focus
+        # Prevent scroll-wheel from changing settings: requires click-to-focus
         self._no_scroll = NoScrollFilter(self)
         for widget in left.findChildren((QComboBox, QSlider, QSpinBox)):
             widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -4283,7 +4250,18 @@ class AlphaCutWindow(QMainWindow):
         left_scroll.setMaximumWidth(440)
         left_scroll.setWidget(left)
         self.left_scroll = left_scroll
-        root.addWidget(left_scroll); root.addWidget(right, stretch=1)
+        left_rail = QWidget()
+        left_rail.setMinimumWidth(360); left_rail.setMaximumWidth(440)
+        rail_layout = QVBoxLayout(left_rail); rail_layout.setContentsMargins(0, 0, 0, 0)
+        rail_layout.addWidget(left_scroll, stretch=1); rail_layout.addWidget(action_panel)
+        right.setMinimumHeight(700)
+        right_scroll = QScrollArea()
+        right_scroll.setObjectName('previewPanelScroll')
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setWidget(right)
+        root.addWidget(left_rail); root.addWidget(right_scroll, stretch=1)
         self._configure_focus_order()
         self._toast = ToastWidget(central)
         self._glow_timer = QTimer(self); self._glow_timer.setInterval(80); self._glow_phase = 0.0
@@ -4332,10 +4310,10 @@ class AlphaCutWindow(QMainWindow):
     def _stop_glow(self): self._glow_timer.stop(); self.progress_bar.setStyleSheet("")
 
     def _update_tray_progress(self, pct):
-        if self._tray and self._tray.isVisible(): self._tray.setToolTip(_trf("tray.progress", "{app} — {pct}%", app=APP_NAME, pct=pct))
+        if self._tray and self._tray.isVisible(): self._tray.setToolTip(_trf("tray.progress", "{app}: {pct}%", app=APP_NAME, pct=pct))
 
     def _update_memory_display(self, ram_pct):
-        color = '#ef4444' if ram_pct > 85 else '#f59e0b' if ram_pct > 70 else '#4a5168'
+        color = '#ef4444' if ram_pct > 85 else '#f59e0b' if ram_pct > 70 else '#9ca6bd'
         label = "RAM HIGH" if ram_pct > 85 else "RAM WARN" if ram_pct > 70 else "RAM"
         self.lbl_memory.setText(f"{label}: {ram_pct:.0f}%")
         self.lbl_memory.setStyleSheet(f"color: {color};")
@@ -4423,7 +4401,7 @@ class AlphaCutWindow(QMainWindow):
                 QDesktopServices.openUrl(QUrl(f"https://github.com/{GITHUB_REPO}/releases"))
         else:
             self._toast_msg(f"You're up to date (v{data['current']})")
-            self.lbl_status.setText(_tr("status.up_to_date", "Ready — up to date"))
+            self.lbl_status.setText(_tr("status.up_to_date", "Ready: up to date"))
 
     def _check_ffmpeg(self):
         ff = find_ffmpeg()
@@ -4605,6 +4583,8 @@ class AlphaCutWindow(QMainWindow):
         self._batch_job_settings = {}
         ext = os.path.splitext(path)[1].lower()
         self._is_image = ext in IMAGE_EXTENSIONS
+        self.combo_fmt.setVisible(not self._is_image)
+        self.quality_control.setVisible(not self._is_image)
         self.grp_batch.setVisible(False); self.job_table.clear_all(); self.thumb_grid.clear_all()
         self.preview.clear_mask_edits()
         add_recent_file(path)
@@ -4626,12 +4606,12 @@ class AlphaCutWindow(QMainWindow):
             try:
                 im = Image.open(path); w, h = im.size; im.close()
                 self.s_res._val.setText(f"{w}x{h}")
-                self.s_fps._val.setText("—"); self.s_dur._val.setText(_tr("media.image", "image"))
+                self.s_fps._val.setText("n/a"); self.s_dur._val.setText(_tr("media.image", "image"))
                 self.s_frm._val.setText("1"); self.info_w.setVisible(True)
                 self._video_info = None
             except Exception:
                 self.info_w.setVisible(False); self._video_info = None
-            self.lbl_estimate.setText(_tr("label.png_output", "→ PNG"))
+            self.lbl_estimate.setText(_tr("label.png_output", "PNG image (.png)"))
             self.chk_audio.setEnabled(False); self.chk_audio.setChecked(False)
             self.sl_scrub.setEnabled(False)
             self.btn_start.setEnabled(True); self.btn_preview.setEnabled(True)
@@ -4743,6 +4723,8 @@ class AlphaCutWindow(QMainWindow):
             if os.path.isfile(p) and os.path.splitext(p)[1].lower() in (VIDEO_EXTENSIONS | IMAGE_EXTENSIONS)
         ]
         if not self._batch_jobs: return
+        self.combo_fmt.setVisible(True)
+        self.quality_control.setVisible(True)
         self._batch_job_settings = {}
         self._input_path = self._batch_jobs[0]
         self._is_image = os.path.splitext(self._input_path)[1].lower() in IMAGE_EXTENSIONS
@@ -4844,12 +4826,12 @@ class AlphaCutWindow(QMainWindow):
     def _preview_done(self, orig, proc, mask_bw, mask_gray, mask_overlay, mask_metrics):
         self.preview.set_images(orig, proc, mask_bw, mask_gray, mask_overlay)
         self._update_mask_quality(mask_metrics)
-        self.btn_preview.setEnabled(True); self.btn_preview.setText(_tr("btn.preview", "Preview (Ctrl+P)"))
-        self.lbl_status.setText(_tr("status.preview_ready", "Preview ready — drag divider to compare"))
-        self._toast_msg(_tr("toast.preview_ready", "Preview ready — drag to compare"))
+        self.btn_preview.setEnabled(True); self.btn_preview.setText(_tr("btn.preview", "Preview"))
+        self.lbl_status.setText(_tr("status.preview_ready", "Preview ready: drag divider to compare"))
+        self._toast_msg(_tr("toast.preview_ready", "Preview ready: drag to compare"))
 
     def _preview_err(self, msg):
-        self.btn_preview.setEnabled(True); self.btn_preview.setText(_tr("btn.preview", "Preview (Ctrl+P)"))
+        self.btn_preview.setEnabled(True); self.btn_preview.setText(_tr("btn.preview", "Preview"))
         self.lbl_mask_quality.setText(_tr("mask_quality.placeholder", "Mask quality appears after preview"))
         self._log(f"Preview error: {msg}"); self._toast_msg("Preview failed")
 
@@ -4975,7 +4957,7 @@ class AlphaCutWindow(QMainWindow):
         def _on_error(msg):
             dlg.close()
             self._log(f"Download error: {msg}")
-            self._toast_msg("Model download failed — see log")
+            self._toast_msg("Model download failed: see log")
         worker.progress.connect(_on_progress)
         worker.finished.connect(_on_finished)
         worker.error.connect(_on_error)
@@ -5128,7 +5110,7 @@ class AlphaCutWindow(QMainWindow):
         self.progress_bar.setValue(0); self._start_glow()
         self.lbl_status.setText(_tr("status.starting", "Starting...")); self.lbl_frame.setText("")
         self.btn_copy_path.setVisible(False); self.btn_open_folder.setVisible(False); self.btn_drag_out.setVisible(False)
-        if self._tray: self._tray.show(); self._tray.setToolTip(_trf("tray.processing", "{app} — Processing...", app=APP_NAME))
+        if self._tray: self._tray.show(); self._tray.setToolTip(_trf("tray.processing", "{app}: Processing...", app=APP_NAME))
 
     def _cancel(self):
         for w in [self._worker, self._batch_worker, self._preview_worker, self._quick_preview_worker, self._chroma_detect_worker, self._thumbnail_loader, self._model_dl_worker]:
@@ -5157,13 +5139,13 @@ class AlphaCutWindow(QMainWindow):
         self._reset()
         self.lbl_status.setText(f"Batch complete: {completed}/{total}")
         self._toast_msg(_trf("toast.batch_done", "Batch done: {completed}/{total} files", completed=completed, total=total), 5000)
-        self.btn_start.setText(_tr("btn.start", "Start Processing (Ctrl+Enter)"))
+        self.btn_start.setText(_tr("btn.start", "Start Processing"))
         if self._tray and self._tray.isVisible():
             self._tray.showMessage(APP_NAME, _trf("toast.batch_complete", "Batch complete: {completed}/{total}", completed=completed, total=total), QSystemTrayIcon.MessageIcon.Information, 5000)
 
     def _err(self, msg):
         self._reset(); self.lbl_status.setText(_tr("status.error", "Error"))
-        self._log(f"\nERROR:\n{msg}"); self._toast_msg("Failed — see log", 5000)
+        self._log(f"\nERROR:\n{msg}"); self._toast_msg("Failed: see log", 5000)
 
     def _reset(self):
         has_video = bool(self._batch_jobs and any(os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS for p in self._batch_jobs))
@@ -5173,7 +5155,7 @@ class AlphaCutWindow(QMainWindow):
         self.btn_cancel.setVisible(False); self._stop_glow()
         if self._tray: self._tray.hide()
         if self._batch_jobs: self.btn_start.setText(_trf("btn.start_batch", "Start Batch ({count})", count=len(self._batch_jobs)))
-        else: self.btn_start.setText(_tr("btn.start", "Start Processing (Ctrl+Enter)"))
+        else: self.btn_start.setText(_tr("btn.start", "Start Processing"))
 
     def _copy_path(self):
         if self._last_output:
@@ -5248,6 +5230,22 @@ def _json_line(obj):
     """Print a single JSON object as one line to stdout."""
     print(json.dumps(obj, ensure_ascii=False), flush=True)
 
+def _resolve_model(requested):
+    """Prefer a full model name, then accept only an unambiguous partial label."""
+    query = str(requested).strip().casefold()
+    for label, config in MODELS.items():
+        name = label.split('(', 1)[0].strip().casefold()
+        filename = os.path.splitext(os.path.basename(config['file']))[0].casefold()
+        if query in (label.casefold(), name, filename):
+            return label
+    matches = [label for label in MODELS if query and query in label.casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise ValueError(f"Ambiguous model: {requested}. Choose: {', '.join(matches)}")
+    raise ValueError(f"Unknown model: {requested}. Options: {', '.join(MODELS)}")
+
+
 def run_cli(args):
     """Headless CLI processing."""
     if _HAS_QT:
@@ -5305,11 +5303,11 @@ def run_cli(args):
         else:
             print("Done.")
 
-    model_names = list(MODELS.keys())
-    model_key = model_names[0]
-    for i, name in enumerate(model_names):
-        if args.model.lower() in name.lower():
-            model_key = name; break
+    try:
+        model_key = _resolve_model(args.model)
+    except ValueError as error:
+        _error(error)
+        _finish()
     fmt = args.format
     if fmt not in ALL_OUTPUT_FORMAT_VALUES:
         _error(f"Unknown format: {fmt}. Options: {', '.join(ALL_OUTPUT_FORMAT_VALUES)}")
@@ -5551,7 +5549,7 @@ def run_watch_folder(args):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# PIPE MODE — raw RGBA to stdout for FFmpeg/scriptable pipelines
+# PIPE MODE: raw RGBA to stdout for FFmpeg/scriptable pipelines
 # ═══════════════════════════════════════════════════════════════════════════════
 def _open_pipe_decoder(cmd):
     """Open FFmpeg for pipe mode without risking a blocked stderr pipe."""
@@ -5587,11 +5585,11 @@ def run_pipe(args):
         ratio = args.max_res / max(w, h)
         sw = int(w * ratio) // 2 * 2; sh = int(h * ratio) // 2 * 2
 
-    model_names = list(MODELS.keys())
-    model_key = model_names[0]
-    for name in model_names:
-        if args.model.lower() in name.lower():
-            model_key = name; break
+    try:
+        model_key = _resolve_model(args.model)
+    except ValueError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
 
     bg_color = None
     if args.bg_color:
@@ -5656,7 +5654,7 @@ def run_pipe(args):
         proc.terminate()
         proc.wait()
 
-    print(f"PIPE: done — {frame_num} frames", file=sys.stderr)
+    print(f"PIPE: done: {frame_num} frames", file=sys.stderr)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -5716,6 +5714,8 @@ def build_parser():
                         help='Process currently stable watch-folder files, then exit')
     parser.add_argument('--runtime-info', action='store_true',
                         help='Print ONNX Runtime provider diagnostics and install profile guidance')
+    parser.add_argument('--review-dir', help=argparse.SUPPRESS)
+    parser.add_argument('--review-input', help=argparse.SUPPRESS)
     parser.add_argument('--version', action='version', version=f'AlphaCut v{__version__}')
     return parser
 
@@ -5724,6 +5724,10 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     args.audio = not args.no_audio
+    if bool(args.review_dir) != bool(args.review_input):
+        parser.error('--review-dir and --review-input must be supplied together')
+    if args.review_dir and (args.input or args.watch_folder or args.pipe):
+        parser.error('Release review cannot be combined with processing modes')
 
     if args.runtime_info:
         print(_format_runtime_diagnostics(include_notes=True))
@@ -5744,6 +5748,11 @@ def main():
         print("For CLI mode, use: python AlphaCut.py -i video.mp4 -f webm")
         sys.exit(1)
 
+    if args.review_dir:
+        os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+        if sys.platform == 'win32':
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
     app = QApplication(sys.argv)
     app.setStyle('Fusion'); app.setStyleSheet(DARK_STYLE); app.setWindowIcon(get_app_icon())
     pal = QPalette()
@@ -5757,6 +5766,10 @@ def main():
     pal.setColor(QPalette.ColorRole.Highlight, QColor(108, 92, 231))
     pal.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
     app.setPalette(pal)
+    if args.review_dir:
+        from alphacut_review import run_review
+        run_review(sys.modules[__name__], app, args.review_input, args.review_dir)
+        return
     win = AlphaCutWindow(); win.show()
     sys.exit(app.exec())
 

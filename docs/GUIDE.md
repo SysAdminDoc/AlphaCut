@@ -1,0 +1,162 @@
+# AlphaCut guide
+
+[Back to the README](../README.md)
+
+## Working with images and video
+
+Open a file with **Browse**, or add several with **Browse Batch**. Pick the model for your subject, then use **Preview** to inspect the result before exporting. The left settings panel scrolls independently of the preview.
+
+**Compare** shows a draggable original/result divider. Use **Mask Gray** to inspect soft edges, **Mask B/W** for coverage, or **Mask Overlay** to find holes. The mask summary describes the current preview frame. Its jitter-risk label is a heuristic, not a measurement across an entire video.
+
+The mask toolbar includes a region selector and paint brushes for keeping or removing parts of the subject. Undo reverses the last stroke. Clear removes all manual mask edits. Changes apply to previews and exports.
+
+Images export as PNG. Transparent PNG, ProRes 4444 and WebM VP9 are useful when the next editor supports alpha. H.264 and HEVC don't preserve transparency in this workflow; choose a solid/image background, green screen or a separate foreground/alpha pair instead. Check a short clip in the editor where you'll use it.
+
+For video, Preview samples the scrub position. **10s Preview** renders a short segment. Benchmark estimates duration from sample frames; it isn't a guaranteed finish time. Frame skipping reuses masks and can lose moving edges. Temporal smoothing can help consistency, but it doesn't turn a per-frame model into a temporal matting model.
+
+Batch jobs run sequentially and allow per-job model/format overrides. Presets save settings; the recent-files list keeps up to 20 paths. Output naming supports `{name}`, `{model}`, `{format}` and `{date}`.
+
+## Install from source
+
+Use Python 3.12 or newer in a virtual environment. The Windows release was built with Python 3.13.
+
+```powershell
+git clone https://github.com/SysAdminDoc/AlphaCut.git
+cd AlphaCut
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python AlphaCut.py
+```
+
+On Linux/macOS, use `.venv/bin/python` in those commands. FFmpeg and ffprobe must be on PATH for video. Download them from the [FFmpeg project](https://ffmpeg.org/download.html) or your operating system's package manager. They're not bundled with the Windows downloads.
+
+### Accelerator profiles
+
+Use a separate virtual environment for each runtime profile. Don't install CPU, CUDA and DirectML wheels over one another.
+
+| Runtime | Desktop profile | Headless profile |
+| --- | --- | --- |
+| CPU | `requirements.txt` | `requirements-cli.txt` |
+| NVIDIA CUDA | `requirements-cuda.txt` | `requirements-cli-cuda.txt` |
+| Windows DirectML | `requirements-directml.txt` | `requirements-cli-directml.txt` |
+| macOS CoreML | `requirements-coreml.txt` | `requirements-cli-coreml.txt` |
+
+Install the chosen file with `.venv\Scripts\python -m pip install -r <file>`, then run `.venv\Scripts\python AlphaCut.py --runtime-info`. Use `.venv/bin/python` on Linux/macOS. CUDA requires compatible CUDA 12 and cuDNN 9 libraries. An installed runtime wheel doesn't prove a GPU provider is usable. This release was exercised with CPU inference on Windows, not those accelerator profiles.
+
+## CLI examples
+
+Exact model names avoid ambiguous choices such as `BiRefNet`.
+
+```powershell
+# A transparent image
+.venv\Scripts\python AlphaCut.py -i photo.jpg -m u2net -o cutout.png
+
+# Alpha video for an editor that accepts ProRes 4444
+.venv\Scripts\python AlphaCut.py -i video.mp4 -f prores -m birefnet-general
+
+# Replace the background
+.venv\Scripts\python AlphaCut.py -i video.mp4 -f mp4 --bg-image beach.jpg
+
+# Reduce green spill and retain estimated ground shadows
+.venv\Scripts\python AlphaCut.py -i greenscreen.mp4 -f prores --spill 60 --shadow 40
+
+# Multiple inputs, preserving each output
+.venv\Scripts\python AlphaCut.py -i one.mp4 two.mp4 -f webm --frame-skip 3
+
+# Separate foreground and alpha for an editor without alpha-video support
+.venv\Scripts\python AlphaCut.py -i video.mp4 -f fg_alpha -m u2net
+
+# Remove the subject instead
+.venv\Scripts\python AlphaCut.py -i video.mp4 -f prores --invert --bg-color 0,0,0
+
+# Process stable files in a local folder once
+.venv\Scripts\python AlphaCut.py --watch-folder C:\AlphaCut\inbox --watch-output C:\AlphaCut\out --watch-preset C:\AlphaCut\preset.json --watch-once --json
+```
+
+Watch mode processes top-level stable media files and saves signatures in the output folder. A long-running watch retries failed jobs after the retry interval. Keep output separate from input to avoid reprocessing exported files.
+
+Raw pipe output is RGBA frames, not a self-describing video file. Read the dimensions and frame rate from the stderr `PIPE_HEADER`; pass those exact values to the downstream FFmpeg command. Use a binary-safe shell. Don't copy a fixed 1920x1080 example for a different source size.
+
+JSON mode writes line-delimited events. Successful inputs emit `done`; a successful run ends with `complete`. Failures return a nonzero exit code and end with `failed`. Unknown or ambiguous model names fail before processing.
+
+## CLI Reference
+
+| Flag | Default | Description |
+|---|---|---|
+| `-i`, `--input` | None | Input video/image file(s) |
+| `-o`, `--output` | Auto-named | Output path |
+| `-m`, `--model` | `u2net_human_seg` | Exact model name, or a unique partial match |
+| `-f`, `--format` | `mp4` | mp4, hevc, av1, prores, webm, webp_anim, gif_anim, png_seq, greenscreen, matte, fg_alpha, mp4_nvenc, hevc_nvenc, mp4_qsv, hevc_qsv |
+| `--gpu-device` | -1 (auto) | GPU device index for inference |
+| `--fp16` | None | Use half-precision inference on GPU |
+| `--allow-large-animation` | None | Override animated WebP/GIF RAM safety refusal |
+| `--max-res` | 0 (original) | Max resolution |
+| `--edge` | 0 | Edge softness (0-100) |
+| `--shift` | 0 | Mask shift (-20 to +20) |
+| `--temporal` | 0 | Temporal smooth (0-7) |
+| `--frame-skip` | 1 | Process every Nth frame |
+| `--invert` | None | Invert mask |
+| `--spill` | 0 | Spill suppression (0-100) |
+| `--spill-color` | green | Spill color: green, blue, red |
+| `--shadow` | 0 | Shadow preservation (0-100) |
+| `--bg-color` | None | Background R,G,B |
+| `--bg-image` | None | Background image path |
+| `--no-audio` | None | Strip audio |
+| `-y`, `--overwrite` | None | Overwrite output without confirmation |
+| `--chroma-key` | None | Use FFmpeg chroma-key when a green/blue screen is detected |
+| `--pipe` | None | Stream raw RGBA to stdout for FFmpeg pipelines |
+| `--json` | None | Emit newline-delimited JSON progress/status/error events; failures exit non-zero and end with a `failed` event |
+| `--watch-folder` | None | Poll a local folder and process stable media files as they arrive |
+| `--watch-output` | `<watch-folder>/alphacut_out` | Output directory for watch-folder jobs |
+| `--watch-preset` | None | Preset JSON path or saved GUI preset name for watch-folder jobs |
+| `--watch-output-pattern` | `{name}_alphacut` | Output naming pattern for watch-folder jobs |
+| `--watch-interval` | 2.0 | Seconds between watch-folder scans |
+| `--watch-stable-seconds` | 2.0 | Seconds a file size/mtime must remain unchanged before processing |
+| `--watch-retry-seconds` | 30.0 | Seconds before retrying a failed watch-folder job |
+| `--watch-state` | `<watch-output>/.alphacut-watch-state.json` | Processed-file signature state file |
+| `--watch-once` | None | Process currently stable watch-folder files, then exit |
+| `--runtime-info` | None | Print ONNX Runtime provider diagnostics and install profile guidance |
+
+## Models
+
+The [registry](../models.json) lists 12 entries, including model URLs, preprocessing settings, expected SHA-256 and declared licenses. Models are downloaded separately on first use and verified against those hashes. A hash mismatch refuses the file.
+
+Start with `u2net_human_seg` for people, `u2net` for general subjects or `u2netp` for a smaller initial download. ISNet and the BiRefNet variants offer other subject/task choices. Compare them on your own footage. Speed, hair detail and edge quality depend on the model, scene, resolution and hardware.
+
+U2Net references: [upstream project](https://github.com/xuebinqin/U-2-Net) and the [rembg model distribution](https://github.com/danielgatis/rembg). Review each model's own terms before redistribution; the application's source license does not replace them.
+
+## Limits and troubleshooting
+
+- **Soft or missing edges:** inspect the mask, try another model and use the paint tools. Fine hair, motion blur and low-contrast backgrounds can need manual work.
+- Video exports require FFmpeg. Hardware encoder choices appear only when FFmpeg reports support; the CPU Windows build doesn't include CUDA inference.
+- Animated GIF/WebP export keeps frames in memory. The app rejects unsafe estimates by default. Prefer video or PNG sequences for long clips. `ALPHACUT_ANIMATION_MEMORY_LIMIT_MB` sets the budget; `--allow-large-animation` deliberately overrides the refusal and can exhaust RAM.
+- Interrupted video jobs save progress periodically. Keep the same input, output and relevant settings when resuming. Verify the result before removing the source.
+
+Settings, presets, model downloads and logs live under `~/.alphacut`. Media processing is local. Startup update checks contact GitHub, and uncached models require network access. Startup never installs or uninstalls Python packages.
+
+## Docker
+
+These are source-build options, not prebuilt images validated in this Windows release. Install Docker and, for CUDA, the NVIDIA Container Toolkit first.
+
+```bash
+docker build -t alphacut .
+docker run --rm -v /path/to/media:/data alphacut -i /data/video.mp4 -f webm -o /data/output.webm
+docker run --rm -v /path/to/watch:/watch -v /path/to/output:/output alphacut --watch-folder /watch --watch-output /output --watch-once --json
+
+docker build -f Dockerfile.gpu -t alphacut:gpu .
+docker run --rm --gpus all -v /path/to/media:/data alphacut:gpu -i /data/video.mp4 -f webm --gpu-device 0
+```
+
+## Development and Windows builds
+
+```powershell
+.venv\Scripts\python -m pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest -q
+.\packaging\windows\build-release.ps1
+```
+
+The maintained spec includes the model registry, locale template and app icon. The installer is per-user. Build and inspect the distributables locally before uploading a release.
+
+Set `ALPHACUT_SIGN=1` to request signing using a suitable configured certificate. You can also set `ALPHACUT_SIGN_CERT_SHA1`, or a certificate path/password via `ALPHACUT_SIGN_CERT_PATH` and `ALPHACUT_SIGN_CERT_PASSWORD`. `ALPHACUT_SIGNTOOL` can locate the signing tool. A requested but unavailable signing configuration fails the build.
+
+The public Windows package combines AlphaCut's MIT source with PyQt6 and other components under their own terms. See [distribution notices](distribution/NOTICE.txt) and the corresponding-source downloads linked from the release. Source profiles for other platforms are not installation guarantees.

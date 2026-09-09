@@ -1,0 +1,89 @@
+{
+  "version": "1.6.14",
+  "frozen": false,
+  "backend": "offscreen",
+  "realModelInference": true,
+  "model": "u2net",
+  "providers": [
+    "AzureExecutionProvider",
+    "CPUExecutionProvider"
+  ],
+  "inputSha256": "2b70a5b440de9b5064d304465ff2b4e9d1d8430084cc55f44e726b813a43821c",
+  "outputSha256": "e1f855db08f1e6aafcd03dbd2b6e48444b4205f4a83e3de674aebf12b67b7ac0",
+  "modelSha256": "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
+  "checks": [
+    "Actual CPU model preview completed",
+    "Actual GUI image export completed",
+    "12 packaged registry models",
+    "Locale template present",
+    "App icon decodes",
+    "Expanded preview",
+    "PNG image output is labelled correctly",
+    "Full-resolution RGBA export with genuine alpha",
+    "Actions visible at 900x650",
+    "Preview and toolbar do not overlap at 900x650"
+  ],
+  "captures": [
+    {
+      "file": "00-empty.png",
+      "width": 1650,
+      "height": 1200,
+      "sha256": "e6d4ff027b02396418807e116e4183f59fbb51b2648d72a359f23da64056f416",
+      "logicalSize": [
+        1320,
+        960
+      ],
+      "devicePixelRatio": 1.25
+    },
+    {
+      "file": "01-comparison.png",
+      "width": 1650,
+      "height": 1200,
+      "sha256": "56f1f5b7ff1d4b9bea77cf6062fd01d2c63054ca5e9af8a5218f609eff48e49b",
+      "logicalSize": [
+        1320,
+        960
+      ],
+      "devicePixelRatio": 1.25
+    },
+    {
+      "file": "02-mask.png",
+      "width": 1650,
+      "height": 1200,
+      "sha256": "adea5bb2f789c2a90aff7cfa4259d55f6d22a5a4d6332fb062bf7d07047a73c9",
+      "logicalSize": [
+        1320,
+        960
+      ],
+      "devicePixelRatio": 1.25
+    },
+    {
+      "file": "03-export.png",
+      "width": 1650,
+      "height": 1200,
+      "sha256": "e9b2416a0148f5530b342546072ed5266cdb8d45ed4d269fda5d44fd9c75a24a",
+      "logicalSize": [
+        1320,
+        960
+      ],
+      "devicePixelRatio": 1.25
+    },
+    {
+      "file": "04-narrow.png",
+      "width": 1125,
+      "height": 813,
+      "sha256": "7faac742ef32a4a7172583eab3c757b83dedfda96d7809b72ab9751c4c8180c6",
+      "logicalSize": [
+        900,
+        650
+      ],
+      "devicePixelRatio": 1.25
+    }
+  ],
+  "limits": [
+    "Offscreen Qt rendering, not active-screen automation",
+    "Generated input photograph; inference and saved output are real",
+    "Save-picker return path supplied by this harness",
+    "System tray and startup update checks disabled for this review"
+  ]
+}

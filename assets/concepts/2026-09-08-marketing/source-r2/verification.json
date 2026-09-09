@@ -1,0 +1,50 @@
+{
+  "version": "1.6.13",
+  "backend": "offscreen",
+  "realModelInference": true,
+  "syntheticInput": true,
+  "sourceIconDecodes": false,
+  "checks": [
+    "Actual image load enabled preview",
+    "Real model preview worker completed"
+  ],
+  "captures": [
+    {
+      "name": "01-empty",
+      "width": 1650,
+      "height": 1200,
+      "logicalWidth": 1320,
+      "logicalHeight": 960,
+      "devicePixelRatio": 1.25
+    },
+    {
+      "name": "02-comparison",
+      "width": 1650,
+      "height": 1200,
+      "logicalWidth": 1320,
+      "logicalHeight": 960,
+      "devicePixelRatio": 1.25
+    },
+    {
+      "name": "03-mask",
+      "width": 1650,
+      "height": 1200,
+      "logicalWidth": 1320,
+      "logicalHeight": 960,
+      "devicePixelRatio": 1.25
+    },
+    {
+      "name": "04-narrow",
+      "width": 1125,
+      "height": 813,
+      "logicalWidth": 900,
+      "logicalHeight": 650,
+      "devicePixelRatio": 1.25
+    }
+  ],
+  "limits": [
+    "Source-window render, not installed-package evidence",
+    "Startup update check and system tray disabled in the test harness",
+    "No user desktop input, real media or personal settings accessed"
+  ]
+}

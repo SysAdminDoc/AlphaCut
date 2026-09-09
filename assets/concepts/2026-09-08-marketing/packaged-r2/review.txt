@@ -1,0 +1,13 @@
+AlphaCut v1.6.14, first Windows build on a private desktop
+
+Rejected. Startup failed before any screenshot was made:
+ImportError: DLL load failed while importing QtWidgets:
+The specified procedure could not be found.
+
+Dependency discovery had collected similarly named runtime libraries from
+unrelated installed tools. The build now restricts its search path and rejects
+binary origins outside the selected Python environment and Windows directories.
+The rebuilt executable passed packaged-r3 without this startup error.
+
+Failed executable SHA256:
+4128166fc8d54522f25381d7a1eced619dfd6e829296f1d410dfdced53a38fa5

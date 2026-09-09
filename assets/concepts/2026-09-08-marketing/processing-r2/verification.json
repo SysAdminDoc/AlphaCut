@@ -1,0 +1,21 @@
+{
+  "version": "1.6.13",
+  "model": "u2net",
+  "provider": "CPUExecutionProvider",
+  "modelBytes": 175997641,
+  "modelSha256": "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491",
+  "sourceSha256": "2b70a5b440de9b5064d304465ff2b4e9d1d8430084cc55f44e726b813a43821c",
+  "outputSha256": "e1f855db08f1e6aafcd03dbd2b6e48444b4205f4a83e3de674aebf12b67b7ac0",
+  "syntheticInput": true,
+  "realModelInference": true,
+  "command": [
+    "AlphaCut.py",
+    "-i",
+    "C:\\repos\\AlphaCut\\assets\\concepts\\2026-09-08-marketing\\sample-backpack-original.png",
+    "-o",
+    "C:\\repos\\AlphaCut\\assets\\concepts\\2026-09-08-marketing\\processing-r2\\backpack-u2net.png",
+    "-m",
+    "u2net (General Purpose)",
+    "--json"
+  ]
+}

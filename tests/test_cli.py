@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _ALPHACUT = os.path.join(_REPO_ROOT, 'AlphaCut.py')
-_README = os.path.join(_REPO_ROOT, 'README.md')
+_README = os.path.join(_REPO_ROOT, 'docs', 'GUIDE.md')
 
 
 def _build_parser():
@@ -51,7 +51,7 @@ def _read_source(path):
 
 def _readme_cli_flags():
     readme = _read_source(_README)
-    section = readme.split('## CLI Reference', 1)[1].split('## AI Models', 1)[0]
+    section = readme.split('## CLI Reference', 1)[1].split('## Models', 1)[0]
     return set(re.findall(r'`(-{1,2}[A-Za-z][A-Za-z0-9-]*)`', section))
 
 

@@ -1,0 +1,46 @@
+[
+  {
+    "file": "direction-01-cut-planes.png",
+    "sha256": "a2b863be82f975c06167f0f4e30f4e501f7d6476512dab7a04c8f226ff1babf2",
+    "size": [
+      1254,
+      1254
+    ],
+    "mode": "RGBA",
+    "transparentPixels": 1119236,
+    "visibleBounds": [
+      37,
+      88,
+      1200,
+      1204
+    ],
+    "cornersAlpha": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  {
+    "file": "direction-02-cutout-aperture.png",
+    "sha256": "9ab8605842d6d253d28afc4f14b6b7819b54c7387e4d33ff52b273023a718764",
+    "size": [
+      1254,
+      1254
+    ],
+    "mode": "RGBA",
+    "transparentPixels": 1299306,
+    "visibleBounds": [
+      57,
+      53,
+      1200,
+      1198
+    ],
+    "cornersAlpha": [
+      0,
+      0,
+      0,
+      0
+    ]
+  }
+]

@@ -1,0 +1,205 @@
+{
+  "version": "1.6.13",
+  "commit": "14fbb0687880c8fba99e5ce5c9453c7943b5b101",
+  "capturedAt": "2026-09-09T02:40:46.843Z",
+  "files": [
+    {
+      "path": ".dockerignore",
+      "bytes": 119,
+      "sha256": "f64118f1ad404e54ca23d3163f9cd61f015566bdce362a09c96b11d35303f1b7",
+      "tracked": true
+    },
+    {
+      "path": ".gitignore",
+      "bytes": 315,
+      "sha256": "4dc868f045fcc28f435f61132b31725d7906e105ceb62ad883619b906784e153",
+      "tracked": true
+    },
+    {
+      "path": "AlphaCut-windows.spec",
+      "bytes": 1178,
+      "sha256": "7e7387d1f4d89a21ef9de98ee10883378acc7691d52261351bc223a1da19ab9f",
+      "tracked": true
+    },
+    {
+      "path": "AlphaCut.py",
+      "bytes": 290208,
+      "sha256": "c7737207e21c9b6c7f185ecbde25dfdd047abb1e8869b979995c99bae00a68aa",
+      "tracked": true
+    },
+    {
+      "path": "Dockerfile",
+      "bytes": 403,
+      "sha256": "5a16ddf1b7a1fd8c94bb9258201bc5b1ea958602c91165d92f3d867751212b6b",
+      "tracked": true
+    },
+    {
+      "path": "Dockerfile.gpu",
+      "bytes": 577,
+      "sha256": "f6510d971752a32d335194b37347d9e86be298c7248f44bcad8f9da79a6f5d5c",
+      "tracked": true
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1092,
+      "sha256": "ce8c03b0d0224a6ac230fcdb8f6f68b4b427d47c8f781fd04ced997deef3e08d",
+      "tracked": true
+    },
+    {
+      "path": "README.md",
+      "bytes": 13585,
+      "sha256": "d681ea47515859e39638cf9c948ae90efd8fc710d3391e9294a68a5593300f2a",
+      "tracked": true
+    },
+    {
+      "path": "RESEARCH.md",
+      "bytes": 11709,
+      "sha256": "0058b1c19b9a560b34a60eb80f3d9111d07da394426488c7b940b4134b0a3c82",
+      "tracked": true
+    },
+    {
+      "path": "ROADMAP.md",
+      "bytes": 199,
+      "sha256": "d668fe0eda3d0115ce878bc21c828fc6fc49b018dcc62b12d9f639ba7c13d80a",
+      "tracked": true
+    },
+    {
+      "path": "locale_template.json",
+      "bytes": 10736,
+      "sha256": "cb547e8df8c2ec0cc51b369b71f60be4aaec1d1597be0b48565850701269e97b",
+      "tracked": true
+    },
+    {
+      "path": "models.json",
+      "bytes": 6152,
+      "sha256": "7d537ceebaf4d1933487881c0eab4a6a2bd1288abb4861a78764c08c39edb7e8",
+      "tracked": true
+    },
+    {
+      "path": "packaging/pyinstaller_runtime_hook.py",
+      "bytes": 57,
+      "sha256": "2f26725d04c87f6555a12d3873aa774fdfaebb38505a9e137e292aa452c769b4",
+      "tracked": true
+    },
+    {
+      "path": "packaging/windows/AlphaCut.iss",
+      "bytes": 1713,
+      "sha256": "a61dacbf38c706e5a3ff38ecf4dae878093b189a645235fa296efa1987d88f0c",
+      "tracked": true
+    },
+    {
+      "path": "packaging/windows/build-release.ps1",
+      "bytes": 8954,
+      "sha256": "8b73d7e36cc8016227bd8d573ec538accca729a4c5a1c5f83e36257acc401e73",
+      "tracked": true
+    },
+    {
+      "path": "requirements-cli-coreml.txt",
+      "bytes": 164,
+      "sha256": "aa242ce7020a9f2f017e6a1848520b32f3f45abb209f57439cd2847d92cfdd62",
+      "tracked": true
+    },
+    {
+      "path": "requirements-cli-cuda.txt",
+      "bytes": 98,
+      "sha256": "69672d54705473e06e8dff96019da194a23801d276ac0267db6c8d24f8e3387f",
+      "tracked": true
+    },
+    {
+      "path": "requirements-cli-directml.txt",
+      "bytes": 108,
+      "sha256": "8a882a2de83dcb4d6bda8eadc3bb84e82cb1b311614f909e86fb669a0525c112",
+      "tracked": true
+    },
+    {
+      "path": "requirements-cli.txt",
+      "bytes": 86,
+      "sha256": "435caebaabdc9e2d24dde481b018ea77c912f4d9a35028c4167af8993efa9197",
+      "tracked": true
+    },
+    {
+      "path": "requirements-coreml.txt",
+      "bytes": 172,
+      "sha256": "d45118b59d2803239c34c04638901d65ef18e49b44f0cac1b5d4b75f1cfe3cce",
+      "tracked": true
+    },
+    {
+      "path": "requirements-cuda.txt",
+      "bytes": 106,
+      "sha256": "e8e9e4e47a8c788e3b87f7032cd7e94b78399c4cc9f321c22fcfe712e5da02e6",
+      "tracked": true
+    },
+    {
+      "path": "requirements-directml.txt",
+      "bytes": 116,
+      "sha256": "5cf08db0961590dca010f5bfc1047af41fa9088197fc8619ead1efece94d7e12",
+      "tracked": true
+    },
+    {
+      "path": "requirements.txt",
+      "bytes": 94,
+      "sha256": "aad9acf173065978df8fdea54960e4f85c6a79591fff0cf67380243c3be5158a",
+      "tracked": true
+    },
+    {
+      "path": "tests/__init__.py",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "tracked": true
+    },
+    {
+      "path": "tests/test_cli.py",
+      "bytes": 8155,
+      "sha256": "e1c38a55ce26eecfa4674ff498b2750b07779e72039fe8682c84a8b71b9efb0a",
+      "tracked": true
+    },
+    {
+      "path": "tests/test_generated_media_cli.py",
+      "bytes": 4359,
+      "sha256": "fa85cde5a95f66bfd20951201247ad8310a9a650e58cf27dcab2905a57e6b2d1",
+      "tracked": true
+    },
+    {
+      "path": "tests/test_real_functions.py",
+      "bytes": 34992,
+      "sha256": "04b5cb9d3802cae4b5af7a49256614afb73f6f2cf170fbf7fe247f3074e02eb5",
+      "tracked": true
+    },
+    {
+      "path": "tests/test_utils.py",
+      "bytes": 6529,
+      "sha256": "2f011bd310032f77ca24d0ab813acd3790503d3540ff6e489693ce1c1c8896bb",
+      "tracked": true
+    },
+    {
+      "path": "LOGO_PROMPTS.md",
+      "bytes": 7636,
+      "sha256": "ce60e50c5667e999765cf73334692eceb16d3c6a6758c5d110a5451267250a98",
+      "tracked": false
+    },
+    {
+      "path": "CHANGELOG.md",
+      "bytes": 13287,
+      "sha256": "702ccc44e7e7c9a901b81da5c872c2ba8a8557b20531f154058b70e092c851c6",
+      "tracked": false
+    },
+    {
+      "path": "Roadmap_Blocked.md",
+      "bytes": 3211,
+      "sha256": "f6e7ddd5b03922067e326d42483d9f03ac3b9c67c06f59bed0ba6da8aabe519a",
+      "tracked": false
+    },
+    {
+      "path": "docs/archive/roadmap/ROADMAP-COMPLETED.md",
+      "bytes": 1001,
+      "sha256": "16f0a2ba0ec6e9af0d7b2d28ec6947864e13d863a2bbf59a1658b33c99ad89d6",
+      "tracked": false
+    },
+    {
+      "path": "embedded-icon.png",
+      "bytes": 271,
+      "sha256": "d7f3519603cbed5604c89a3851fb68f5836bc988ed067664acdd92f33e16c48b",
+      "origin": "Exact decoded _ICON_B64 from the original AlphaCut.py"
+    }
+  ]
+}

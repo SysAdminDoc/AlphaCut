@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+*.egg
+*.spec
+.env
+.venv/
+venv/
+*.bak
+.pytest_cache/
+CLAUDE.md
+
+# Markdown files local-only (except README)
+*.md
+!README.md
+
+# AI config
+CODEX_CHANGELOG.md
+AGENTS.md
+.claude/
+.codex/
+.ai/
+PROJECT_CONTEXT.md
+CONTINUATION_PROMPT.md

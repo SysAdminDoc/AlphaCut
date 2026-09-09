@@ -1,0 +1,184 @@
+[
+  {
+    "name": "altgraph",
+    "version": "0.17.5",
+    "url": "https://files.pythonhosted.org/packages/7e/f8/97fdf103f38fed6792a1601dbc16cc8aac56e7459a9fff08c812d8ae177a/altgraph-0.17.5.tar.gz",
+    "file": "altgraph-0.17.5.tar.gz",
+    "sha256": "c87b395dd12fabde9c99573a9749d67da8d29ef9de0125c7f536699b4a9bc9e7",
+    "bytes": 48428,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "flatbuffers",
+    "version": "25.12.19",
+    "url": "https://codeload.github.com/google/flatbuffers/tar.gz/7e163021e59cca4f8e1e35a7c828b5c6b7915953",
+    "file": "flatbuffers-25.12.19-7e163021e59c.tar.gz",
+    "sha256": "4236c5d22309abeac2384d3800febcc8d60423e8cb2f573abfa8f798352c4536",
+    "bytes": 2359249,
+    "verification": "GitHub release tag resolved to commit; download SHA-256 recorded",
+    "commit": "7e163021e59cca4f8e1e35a7c828b5c6b7915953"
+  },
+  {
+    "name": "numpy",
+    "version": "2.5.3",
+    "url": "https://files.pythonhosted.org/packages/13/01/11703282db468b85f6f7b8c7f22d058de5970d5c7e60a3a8aaa313c3de36/numpy-2.5.3.tar.gz",
+    "file": "numpy-2.5.3.tar.gz",
+    "sha256": "df2d5874ff183595a4ba404edd04f6bd9b5505c1d7708573f6a6c17489a67563",
+    "bytes": 20791231,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "onnxruntime",
+    "version": "1.29.0",
+    "url": "https://codeload.github.com/microsoft/onnxruntime/tar.gz/2e2543fbe9fae542f921d47a72d21d5a4ef0b710",
+    "file": "onnxruntime-1.29.0-2e2543fbe9fa.tar.gz",
+    "sha256": "00a7483d894037b23e5f2a7d9b18c4026e3585e2636b316cd2870b6e1bc660cb",
+    "bytes": 277684829,
+    "verification": "GitHub release tag resolved to commit; download SHA-256 recorded",
+    "commit": "2e2543fbe9fae542f921d47a72d21d5a4ef0b710"
+  },
+  {
+    "name": "packaging",
+    "version": "26.3",
+    "url": "https://files.pythonhosted.org/packages/7d/fa/3944b40b07da9ce895c0e6303a5ab7d53da063554f534556b134a54d6093/packaging-26.3.tar.gz",
+    "file": "packaging-26.3.tar.gz",
+    "sha256": "94edc256424af38762eb31306eed28beb9f0efc50a8837492c9d6fd6004aed79",
+    "bytes": 313412,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "pefile",
+    "version": "2024.8.26",
+    "url": "https://files.pythonhosted.org/packages/03/4f/2750f7f6f025a1507cd3b7218691671eecfd0bbebebe8b39aa0fe1d360b8/pefile-2024.8.26.tar.gz",
+    "file": "pefile-2024.8.26.tar.gz",
+    "sha256": "3ff6c5d8b43e8c37bb6e6dd5085658d658a7a0bdcd20b6a07b1fcfc1c4e9d632",
+    "bytes": 76008,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "pillow",
+    "version": "12.3.0",
+    "url": "https://files.pythonhosted.org/packages/1c/3d/bb7fca845737cf9d7dbde16ed1843984665ff2e0a518f5db43e77ec540b9/pillow-12.3.0.tar.gz",
+    "file": "pillow-12.3.0.tar.gz",
+    "sha256": "3b8182a766685eaa002637e28b4ec8d6b18819a0c71f579bf0dbaa5830297cce",
+    "bytes": 47025035,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "protobuf",
+    "version": "7.36.1",
+    "url": "https://files.pythonhosted.org/packages/86/73/f66c748df06e7fe24e658eddd600d19c4b40bad836c97ce2d0ad9851fb6b/protobuf-7.36.1.tar.gz",
+    "file": "protobuf-7.36.1.tar.gz",
+    "sha256": "d0f6470f0ce2b84e3feaea2d4b816378b37ba4d4aa08a274305373de93e2d524",
+    "bytes": 512499,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "pyinstaller",
+    "version": "6.22.2",
+    "url": "https://files.pythonhosted.org/packages/cc/2b/836d9def811c02522e0921d8b8cdf0c16b0545a216e97e71041758057859/pyinstaller-6.22.2.tar.gz",
+    "file": "pyinstaller-6.22.2.tar.gz",
+    "sha256": "89b65a3ad07d9dd5832253e37bc45f31872d10d7f9d5c9fd0fdd6088a83829dd",
+    "bytes": 4092631,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "pyinstaller-hooks-contrib",
+    "version": "2026.7",
+    "url": "https://files.pythonhosted.org/packages/26/60/d881fa1ba8c160c18d8e6f782bb16ec4640c08bc08fc50f704c368ad4f9e/pyinstaller_hooks_contrib-2026.7.tar.gz",
+    "file": "pyinstaller_hooks_contrib-2026.7.tar.gz",
+    "sha256": "5fbcaacb22c4f4aac869a127dce283f67a4b4cfcc37d496f2446603e6d68aefa",
+    "bytes": 175992,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "PyQt6",
+    "version": "6.11.0",
+    "url": "https://files.pythonhosted.org/packages/8b/47/b25c13eca5bebc6505394d0223e46d7ebf0c57dcac2ed908d7d19b18ab6b/pyqt6-6.11.0.tar.gz",
+    "file": "pyqt6-6.11.0.tar.gz",
+    "sha256": "45dd60aa69976de1918b5ced6b4e7b6a25abd2a919ecef5fd5826ecc76718889",
+    "bytes": 1087430,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "PyQt6_sip",
+    "version": "13.12.0",
+    "url": "https://files.pythonhosted.org/packages/d1/23/16c583dbb6b53e0494dfcf7d1a44778c82e324edda62326727b37f1a5b34/pyqt6_sip-13.12.0.tar.gz",
+    "file": "pyqt6_sip-13.12.0.tar.gz",
+    "sha256": "a7ad45c1e3cec3a2473d37ea9870b6c3baeccc560298623c8eb59265714c06e2",
+    "bytes": 93979,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "pywin32-ctypes",
+    "version": "0.2.3",
+    "url": "https://files.pythonhosted.org/packages/85/9f/01a1a99704853cb63f253eea009390c88e7131c67e66a0a02099a8c917cb/pywin32-ctypes-0.2.3.tar.gz",
+    "file": "pywin32-ctypes-0.2.3.tar.gz",
+    "sha256": "d162dc04946d704503b2edc4d55f3dba5c1d539ead017afa00142c38b9885755",
+    "bytes": 29471,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "scipy",
+    "version": "1.18.1",
+    "url": "https://files.pythonhosted.org/packages/7e/74/66de6258867beb2ef08f35f9f2ac017a52cacd5081714d239ff1a442d458/scipy-1.18.1.tar.gz",
+    "file": "scipy-1.18.1.tar.gz",
+    "sha256": "52c4b7422442aba924d03ad4019852b08a92e64ea187b933135687bfe2747307",
+    "bytes": 30781235,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "setuptools",
+    "version": "84.0.0",
+    "url": "https://files.pythonhosted.org/packages/6d/44/f5da03a8ef95d369145c5bb53050e7877c9f3d312e128605fd9504829143/setuptools-84.0.0.tar.gz",
+    "file": "setuptools-84.0.0.tar.gz",
+    "sha256": "f4695c21257f0d9b537ec2692c941d02ee143b7cc1276941349a546573b2ef73",
+    "bytes": 1168449,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "qtbase",
+    "version": "6.11.2",
+    "url": "https://download.qt.io/archive/qt/6.11/6.11.2/submodules/qtbase-everywhere-src-6.11.2.tar.xz",
+    "file": "qtbase-everywhere-src-6.11.2.tar.xz",
+    "sha256": "5b2e00eccaf5a4d8c14134ffa0ea8dfd0a35ae1ffc7f8d87fa4305a1ed23cf22",
+    "bytes": 50582668,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "qtsvg",
+    "version": "6.11.2",
+    "url": "https://download.qt.io/archive/qt/6.11/6.11.2/submodules/qtsvg-everywhere-src-6.11.2.tar.xz",
+    "file": "qtsvg-everywhere-src-6.11.2.tar.xz",
+    "sha256": "d594337feca84c26fb67fe87b85e6a5c12fda404b611d905f9d138210c311876",
+    "bytes": 2341860,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "qtimageformats",
+    "version": "6.11.2",
+    "url": "https://download.qt.io/archive/qt/6.11/6.11.2/submodules/qtimageformats-everywhere-src-6.11.2.tar.xz",
+    "file": "qtimageformats-everywhere-src-6.11.2.tar.xz",
+    "sha256": "cecd8900f34b6550076309bc94f62f828008b633a4239e0a08c86788f41001f8",
+    "bytes": 2050424,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "qttranslations",
+    "version": "6.11.2",
+    "url": "https://download.qt.io/archive/qt/6.11/6.11.2/submodules/qttranslations-everywhere-src-6.11.2.tar.xz",
+    "file": "qttranslations-everywhere-src-6.11.2.tar.xz",
+    "sha256": "021684c1a7937a9fabc3b056a6698ad5978794caf9ac190fd6cc11399e67c014",
+    "bytes": 1691056,
+    "verification": "publisher SHA-256"
+  },
+  {
+    "name": "Python",
+    "version": "3.13.15",
+    "url": "https://www.python.org/ftp/python/3.13.15/Python-3.13.15.tar.xz",
+    "file": "Python-3.13.15.tar.xz",
+    "sha256": "1e66a7945a48390ee4c2a4268a0e4185884059a13c4aab6d148aa208deea4a76",
+    "bytes": 23160540,
+    "verification": "Official Python release URL; download SHA-256 recorded"
+  }
+]

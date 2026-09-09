@@ -305,7 +305,8 @@ class TestUiAccessibilityResponsive:
         assert 'left_scroll = QScrollArea()' in source
         assert 'left_scroll.setWidgetResizable(True)' in source
         assert 'left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)' in source
-        assert 'root.addWidget(left_scroll); root.addWidget(right, stretch=1)' in source
+        assert 'rail_layout.addWidget(left_scroll, stretch=1)' in source
+        assert 'rail_layout.addWidget(action_panel)' in source
 
     def test_status_and_memory_have_non_color_cues(self):
         source = _read_source()

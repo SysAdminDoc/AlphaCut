@@ -1,0 +1,96 @@
+{
+  "version": "1.6.14",
+  "executableSha256": "ef5f0215f83ab95782877759a8afe68ccef2c08998bd263eee04c34388c3d90e",
+  "inputSha256": "0a98f5d7ec0764bd765d83b0eef305dcdee24d48afab520b67d6490c61e03a42",
+  "realModel": "u2net",
+  "method": "One-second generated static-image clip decoded with FFmpeg and segmented by the exact Windows executable on CPU; real alpha PNG sequence",
+  "frames": [
+    {
+      "file": "frame_000001.png",
+      "mode": "RGBA",
+      "width": 240,
+      "height": 160,
+      "alphaExtrema": [
+        0,
+        255
+      ]
+    },
+    {
+      "file": "frame_000002.png",
+      "mode": "RGBA",
+      "width": 240,
+      "height": 160,
+      "alphaExtrema": [
+        0,
+        255
+      ]
+    },
+    {
+      "file": "frame_000003.png",
+      "mode": "RGBA",
+      "width": 240,
+      "height": 160,
+      "alphaExtrema": [
+        0,
+        255
+      ]
+    },
+    {
+      "file": "frame_000004.png",
+      "mode": "RGBA",
+      "width": 240,
+      "height": 160,
+      "alphaExtrema": [
+        0,
+        255
+      ]
+    },
+    {
+      "file": "frame_000005.png",
+      "mode": "RGBA",
+      "width": 240,
+      "height": 160,
+      "alphaExtrema": [
+        0,
+        255
+      ]
+    },
+    {
+      "file": "frame_000006.png",
+      "mode": "RGBA",
+      "width": 240,
+      "height": 160,
+      "alphaExtrema": [
+        0,
+        255
+      ]
+    }
+  ],
+  "hashes": [
+    {
+      "file": "frame_000001.png",
+      "sha256": "09a2304d704e63fc5baa84c623f0bcb88811929dc7c72b806a5f4186f867f796"
+    },
+    {
+      "file": "frame_000002.png",
+      "sha256": "99346199a94e56d61b051d441043068b8ef66622073479da9b3cb3ff60b17602"
+    },
+    {
+      "file": "frame_000003.png",
+      "sha256": "b9e49fa663a7fd1e2dae62c180a3154843e3621cfb61dc521e7932fbf0690984"
+    },
+    {
+      "file": "frame_000004.png",
+      "sha256": "99346199a94e56d61b051d441043068b8ef66622073479da9b3cb3ff60b17602"
+    },
+    {
+      "file": "frame_000005.png",
+      "sha256": "8b7167c5dc57c9804e6f3c7a53d1fee64ba65fe1cca746420c84008a387d8633"
+    },
+    {
+      "file": "frame_000006.png",
+      "sha256": "8b7167c5dc57c9804e6f3c7a53d1fee64ba65fe1cca746420c84008a387d8633"
+    }
+  ],
+  "limits": "Six low-resolution static frames verify the export pipeline, not temporal stability or real-footage performance"
+}

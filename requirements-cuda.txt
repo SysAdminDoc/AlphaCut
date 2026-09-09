@@ -1,6 +1,8 @@
 # GUI NVIDIA CUDA profile.
-PyQt6>=6.4.0
-Pillow>=12.2.0
-numpy>=1.21.0
-scipy>=1.7.0
+PyQt6==6.11.0
+PyQt6-Qt6==6.11.2
+PyQt6-sip==13.12.0
+Pillow==12.3.0
+numpy==2.5.3
+scipy==1.18.1
 onnxruntime-gpu>=1.19.0
