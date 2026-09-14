@@ -2,6 +2,16 @@
 
 ![Version](https://img.shields.io/badge/version-1.6.14-7560ef?style=flat-square) [![Source license](https://img.shields.io/badge/source_license-MIT-2ea44f?style=flat-square)](LICENSE) ![Platform](https://img.shields.io/badge/platform-Windows-0078d4?style=flat-square)
 
+<p align="center">
+  <a href="https://ko-fi.com/X8K126YVER">
+    <img height="42" src="https://storage.ko-fi.com/cdn/kofi2.png?v=3" alt="Buy me a coffee on Ko-fi" />
+  </a>
+</p>
+
+<p align="center">
+  <sub><em>If this project helps you, a coffee helps me keep working on it.</em></sub>
+</p>
+
 <img src="assets/brand/alphacut.png" alt="AlphaCut cut-plane logo" width="72" align="right">
 
 Remove a background. Keep control of the mask.
