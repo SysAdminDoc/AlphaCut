@@ -13,34 +13,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
 
 ### P0
 
-- [ ] P0 — Read FFmpeg's messages while it runs so damaged video can't hang a job
-  - Why: the job stops for good with no error.
-  - Evidence: reproduced. A clean clip finished in 18 seconds, and the damaged copy stopped at frame 28 of 600.
-  - Touches: AlphaCut.py (extraction in `_process`, `_encode`, `ChromaKeyWorker`), new test
-  - Acceptance: WHEN FFmpeg writes more messages than a pipe can hold, the system SHALL keep processing and SHALL keep the last lines for the error report.
-  - Complexity: S
-
-- [ ] P0 — Never delete finished frames or call a cut-short export a success
-  - Why: a failed encode throws away hours of work, and a failed save gives a short video that looks finished.
-  - Evidence: reproduced. Finished frames are removed after a failed encode, and one failed save gave 5 frames of 20 with a success message.
-  - Touches: AlphaCut.py (`ProcessingWorker._process`, `_encode`), new tests
-  - Acceptance: WHEN encoding fails, the system SHALL keep the finished frames so the next run goes straight to encoding. WHEN a frame can't be saved or the output is short, it SHALL report failure.
-  - Complexity: M
-
-- [ ] P0 — Resume only when the settings match, and keep previews away from saved progress
-  - Why: a resumed job can mix old and new settings, and a 10-second preview erases an interrupted job.
-  - Evidence: reproduced both.
-  - Touches: AlphaCut.py (`_stable_resume_id`, resume check, `QuickPreviewWorker`), new tests
-  - Acceptance: WHEN any setting that changes pixels differs, the system SHALL start over and say so. WHEN a preview runs, saved progress for the full job SHALL be unchanged.
-  - Complexity: S
-
-- [ ] P0 — Fix chroma key: green left in MP4, and a crash on cancel
-  - Why: MP4 output isn't keyed at all, and cancelling closes the app.
-  - Evidence: reproduced. The corner pixel stayed 0,254,0, and `_done(None)` reached the crash handler, which ends the process.
-  - Touches: AlphaCut.py (`ChromaKeyWorker`, `_done`), new tests
-  - Acceptance: WHEN a green-screen clip is keyed to a format without alpha, the system SHALL put the chosen background, or black, where the green was. WHEN the job is cancelled or fails, the app SHALL stay open and say what happened. `--no-audio` SHALL be honored.
-  - Complexity: M
-
 - [ ] P0 — Move to Pillow 13
   - Why: AlphaCut opens images people receive from others, and 12.3.0 has a critical JPEG flaw.
   - Evidence: GHSA-8g5g-8vmr-9782 (critical), GHSA-78g4-xqwv-q3g8 and GHSA-c6hw-5grf-ff96 (high), all fixed in 13.0.0.
@@ -198,13 +170,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Touches: models.json, AlphaCut.py (`predict_mask`), docs/GUIDE.md, notices, tests
   - Acceptance: WHEN each model is chosen, it SHALL download, match its hash and run on CPU and DirectML. BEN3 SHALL show its license before download and keep the same candidate mask between frames.
   - Complexity: M
-
-- [ ] P2 — Stream frames instead of extracting the whole video (resolves the blocked "Streaming frame pipeline")
-  - Why: it removes the disk problem at its source.
-  - Evidence: about 240 GB of temporary frames for ten minutes of 1080p30 (computed). Saving masks instead of finished frames keeps resume.
-  - Touches: AlphaCut.py (`ProcessingWorker`), tests
-  - Acceptance: WHEN a long video is processed, temporary disk use SHALL stay under 10% of today's. Resume, cancel, progress and output frames SHALL match the current behavior.
-  - Complexity: L
 
 - [ ] P2 — Click an object and carry corrections through the shot (resolves the blocked brush-propagation and optical-flow entries)
   - Why: fixing masks frame by frame is the slowest part of the job.

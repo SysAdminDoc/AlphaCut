@@ -1062,6 +1062,10 @@ class AlphaCutEngine:
 
     def reset_temporal(self): self._mask_buffer.clear()
 
+    def remember_masks(self, masks):
+        """Refill the smoothing history from saved masks."""
+        self._mask_buffer.extend(np.array(m, dtype=np.float32) / 255.0 for m in masks)
+
     @staticmethod
     def _detect_providers(gpu_device=-1):
         providers = []; available = ort.get_available_providers()
@@ -1380,11 +1384,41 @@ def get_engine(model_key, log_fn=None, gpu_device=-1, fp16=False):
         _engine_cache['key'] = cache_key; _engine_cache['engine'] = eng; return eng
 
 
+class ChromaKeyEngine(AlphaCutEngine):
+    """Finds a green or blue screen by color. It stands in for the AI model, so every setting works with it."""
+
+    def __init__(self, color, key):
+        self._screen = 1 if color == 'green' else 2
+        self._others = [c for c in range(3) if c != self._screen]
+        self._strength = max(1, key[self._screen] - max(key[c] for c in self._others))
+        self._mask_buffer = deque(maxlen=9)
+
+    def predict_mask(self, pil_img, roi=None):
+        rgb = np.asarray(pil_img.convert('RGB'), dtype=np.float32)
+        # 1.0 is as green as the screen. Skin, gray and every other color come out at 0 or below.
+        screen = rgb[..., self._screen] - np.maximum(rgb[..., self._others[0]], rgb[..., self._others[1]])
+        alpha = np.clip((0.65 - screen / self._strength) / 0.6, 0, 1)
+        mask = Image.fromarray((alpha * 255).astype(np.uint8), 'L')
+        roi_box = self.roi_to_box(pil_img.size, roi)
+        if roi_box:
+            full = Image.new('L', pil_img.size, 0)
+            full.paste(mask.crop(roi_box), roi_box)
+            return full
+        return mask
+
+
+def job_engine(model_key, chroma=None, log_fn=None, gpu_device=-1, fp16=False):
+    """Return what makes the masks: a color keyer when *chroma* describes a screen, else the AI model."""
+    if chroma:
+        return ChromaKeyEngine(**chroma)
+    return get_engine(model_key, log_fn=log_fn, gpu_device=gpu_device, fp16=fp16)
+
+
 def detect_chroma_background(video_path):
     """Sample three frames and test corner patches for green/blue dominance.
 
-    Returns a dict  {'color': 'green'|'blue', 'similarity': float, 'blend': float}
-    when a solid-colour background is detected, or *None* otherwise.
+    Returns a dict  {'color': 'green'|'blue', 'key': (r, g, b)} with the screen's
+    own color when a solid-colour background is detected, or *None* otherwise.
     """
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -1396,8 +1430,8 @@ def detect_chroma_background(video_path):
     if duration < 0.1:
         return None
 
-    green_hits = 0
-    blue_hits = 0
+    green_hits = []
+    blue_hits = []
     total = 0
 
     for frac in (0.25, 0.50, 0.75):
@@ -1429,17 +1463,16 @@ def detect_chroma_background(video_path):
             b = int(patch[:, :, 2].mean())
             total += 1
             if g > 80 and g > r * 1.3 and g > b * 1.3:
-                green_hits += 1
+                green_hits.append((r, g, b))
             elif b > 80 and b > r * 1.3 and b > g * 1.2:
-                blue_hits += 1
+                blue_hits.append((r, g, b))
 
     if total == 0:
         return None
     threshold = total * 0.6
-    if green_hits >= threshold:
-        return {'color': 'green', 'similarity': 0.35, 'blend': 0.05}
-    if blue_hits >= threshold:
-        return {'color': 'blue', 'similarity': 0.35, 'blend': 0.05}
+    for color, hits in (('green', green_hits), ('blue', blue_hits)):
+        if len(hits) >= threshold:
+            return {'color': color, 'key': tuple(int(v) for v in np.median(hits, axis=0))}
     return None
 
 
@@ -1484,6 +1517,23 @@ def find_ffprobe():
         if os.path.isfile(probe): return probe
     return None
 
+def _frame_rate(stream):
+    """Read a stream's frame rate. Variable-rate files report their clock (often 1000) as the nominal rate."""
+    def rate(key):
+        num, _, den = str(stream.get(key) or '0/1').partition('/')
+        return float(num) / float(den or 1) if float(den or 1) else 0.0
+    nominal, average = rate('r_frame_rate'), rate('avg_frame_rate')
+    if nominal > 120 and nominal > average * 1.5:
+        return average or 30.0
+    return nominal or average or 30.0
+
+
+def _is_sideways(stream):
+    """True when the player has to turn the picture a quarter turn, as with portrait phone video."""
+    turns = [d.get('rotation') for d in stream.get('side_data_list', [])] + [stream.get('tags', {}).get('rotate')]
+    return any(t is not None and round(float(t)) % 180 == 90 for t in turns)
+
+
 def get_video_info(filepath):
     ffprobe = find_ffprobe()
     if not ffprobe:
@@ -1500,13 +1550,12 @@ def get_video_info(filepath):
         audio_codecs = [s.get('codec_name', '') for s in streams if s.get('codec_type') == 'audio']
         for stream in streams:
             if stream.get('codec_type') == 'video':
-                fps_str = stream.get('r_frame_rate', '30/1')
-                if '/' in fps_str:
-                    num, den = fps_str.split('/')
-                    fps = float(num) / float(den) if float(den) != 0 else 30.0
-                else: fps = float(fps_str)
+                fps = _frame_rate(stream)
                 dur = float(data.get('format', {}).get('duration', 0))
-                return {'width': int(stream.get('width', 0)), 'height': int(stream.get('height', 0)),
+                width, height = int(stream.get('width', 0)), int(stream.get('height', 0))
+                if _is_sideways(stream):
+                    width, height = height, width  # FFmpeg turns the frames upright as it decodes.
+                return {'width': width, 'height': height,
                         'fps': round(fps, 3), 'duration': dur,
                         'total_frames': int(fps * dur) if dur > 0 else 0,
                         'codec': stream.get('codec_name', 'unknown'),
@@ -1746,7 +1795,148 @@ def suggest_resolution(video_info, model_key):
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# PROCESSING WORKER (single video): Pipelined I/O
+# FRAME PIPES: video frames in and out of FFmpeg without temporary images
+# ═══════════════════════════════════════════════════════════════════════════════
+class JobError(RuntimeError):
+    """A failure whose message is written for the user."""
+
+
+class JobCancelled(Exception):
+    """The user stopped the job."""
+
+
+class _MessageTail:
+    """Reads a process's messages while it runs, because a full pipe would stall it."""
+
+    def __init__(self, stream, keep=20):
+        self._lines = deque(maxlen=keep)
+        self._thread = threading.Thread(target=self._read, args=(stream,), daemon=True)
+        self._thread.start()
+
+    def _read(self, stream):
+        for line in stream:
+            self._lines.append(line.decode('utf-8', 'replace').strip())
+
+    def text(self):
+        """Return the last messages. Call it once the process has ended."""
+        self._thread.join(5)
+        return '\n'.join(self._lines) or 'FFmpeg gave no reason.'
+
+
+class FrameReader:
+    """Iterates over a video's frames as RGB images."""
+
+    def __init__(self, ffmpeg, path, info, max_res=0, seconds=None):
+        self.size = scaled_size(info['width'], info['height'], max_res)
+        cmd = [ffmpeg, '-nostdin', '-v', 'warning']
+        if seconds:
+            cmd += ['-t', f'{seconds:.3f}']
+        cmd += ['-i', path, '-map', '0:v:0', '-r', str(info['fps']), *decode_filter_args(info, max_res),
+                '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      creationflags=_SUBPROCESS_FLAGS)
+        self._messages = _MessageTail(self._proc.stderr)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self._proc.poll() is None:
+            self._proc.kill()
+        self._proc.stdout.close()
+        self._proc.wait()
+
+    def __iter__(self):
+        frame_bytes = self.size[0] * self.size[1] * 3
+        while len(data := self._proc.stdout.read(frame_bytes)) == frame_bytes:
+            yield Image.frombytes('RGB', self.size, data)
+        if self._proc.wait() != 0:
+            raise JobError(f"FFmpeg could not read the video.\n{self._messages.text()}")
+
+
+class FrameWriter:
+    """Encodes images sent to it. The file gets its real name only once it is complete."""
+
+    def __init__(self, ffmpeg, path, mode, size, fps, video_args, audio_path=None, audio_args=()):
+        base, ext = os.path.splitext(path)
+        self.path = path
+        self._part = f'{base}.part{ext}'
+        cmd = [ffmpeg, '-y', '-v', 'warning', '-f', 'rawvideo', '-pix_fmt', {'RGBA': 'rgba', 'RGB': 'rgb24'}[mode],
+               '-s', f'{size[0]}x{size[1]}', '-framerate', str(fps), '-i', 'pipe:0']
+        if audio_path:
+            cmd += ['-i', audio_path]
+        cmd += ['-map', '0:v', *video_args]
+        if audio_path:
+            cmd += ['-map', '1:a', *audio_args]
+        self._proc = subprocess.Popen([*cmd, self._part], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS)
+        self._messages = _MessageTail(self._proc.stderr)
+
+    def write(self, img):
+        try:
+            self._proc.stdin.write(img.tobytes())
+        except OSError:
+            self._proc.wait()
+            raise JobError(self._reason()) from None
+
+    def _reason(self):
+        return f"Encoding failed for {os.path.basename(self.path)}.\n{self._messages.text()}"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type and self._proc.poll() is None:
+            self._proc.kill()
+        try:
+            self._proc.stdin.close()
+        except OSError:
+            pass  # FFmpeg has already gone, and its exit code tells the rest.
+        failed = self._proc.wait() != 0
+        if exc_type or failed:
+            try: os.remove(self._part)
+            except OSError: pass
+            if not exc_type:
+                raise JobError(self._reason())
+        else:
+            os.replace(self._part, self.path)
+
+
+def _with_last_flag(items):
+    """Yield (item, is_last) pairs."""
+    items = iter(items)
+    for item in items:
+        for following in items:
+            yield item, False
+            item = following
+        yield item, True
+
+
+def _save_json(path, data):
+    """Write JSON so a crash or full disk leaves the old file, never half of the new one."""
+    part = f'{path}.part'
+    with open(part, 'w', encoding='utf-8') as f:
+        json.dump(data, f)
+    os.replace(part, path)
+
+
+def _file_stamp(path):
+    st = os.stat(path)
+    return [os.path.abspath(path), st.st_size, st.st_mtime_ns]
+
+
+def _mask_path(folder, index):
+    return os.path.join(folder, f'mask_{index + 1:06d}.png')
+
+
+def _frame_durations(count, fps, step_ms):
+    """Return per-frame times in ms that add up to the real length. Formats round each one to *step_ms*."""
+    ends = [round(i * 1000 / fps / step_ms) * step_ms for i in range(count + 1)]
+    return [max(step_ms, b - a) for a, b in zip(ends, ends[1:])]
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# PROCESSING WORKER (single video): masks first, then the finished frames
 # ═══════════════════════════════════════════════════════════════════════════════
 class ProcessingWorker(QThread):
     progress = pyqtSignal(int)
@@ -1761,9 +1951,9 @@ class ProcessingWorker(QThread):
     def __init__(self, input_path, output_path, model_key, output_format, max_res,
                  edge_softness=0, mask_shift=0, temporal_smooth=0, keep_audio=True,
                  frame_skip=1, invert_mask=False, spill_strength=0, spill_color='green',
-                 shadow_strength=0, bg_color=None, bg_image_path=None, resume_from=0,
+                 shadow_strength=0, bg_color=None, bg_image_path=None,
                  quality=70, roi=None, mask_edits=None, gpu_device=-1, fp16=False,
-                 limit_seconds=None, allow_large_animation=False):
+                 limit_seconds=None, allow_large_animation=False, chroma=None):
         super().__init__()
         self.input_path = input_path; self.output_path = output_path
         self.model_key = model_key; self.output_format = output_format
@@ -1773,7 +1963,6 @@ class ProcessingWorker(QThread):
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
         self.spill_color = spill_color; self.shadow_strength = shadow_strength
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
-        self.resume_from = resume_from
         self.quality = max(0, min(100, quality))
         self.roi = roi
         self.mask_edits = mask_edits or []
@@ -1781,6 +1970,8 @@ class ProcessingWorker(QThread):
         self.fp16 = fp16
         self.limit_seconds = limit_seconds
         self.allow_large_animation = bool(allow_large_animation)
+        self.chroma = chroma   # result of detect_chroma_background(), or None to use the AI model
+        self._bg_image = None
         self._cancelled = False
 
     def cancel(self): self._cancelled = True
@@ -1823,394 +2014,213 @@ class ProcessingWorker(QThread):
             if mem['ram_pct'] > 85:
                 self.log.emit("WARNING: High memory usage: consider lowering resolution")
 
-        tmp_dir = tempfile.mkdtemp(prefix='alphacut_')
-        frames_in = os.path.join(tmp_dir, 'in'); frames_out = os.path.join(tmp_dir, 'out')
-        os.makedirs(frames_in); os.makedirs(frames_out)
-        # Resume support: use deterministic output dir based on input identity
-        # so processed frames survive crashes
-        resume_id = _stable_resume_id(self.input_path)
-        progress_file = os.path.join(APP_DIR, f"resume_{resume_id}.json")
-        persist_out = os.path.join(APP_DIR, f"wip_{resume_id}")
-        resume_frame = self.resume_from
+        # Masks live in a folder named after the input, so an interrupted job can carry on.
+        # A preview gets its own folder and leaves that one alone.
+        preview_dir = tempfile.mkdtemp(prefix='alphacut_') if self.limit_seconds else None
+        masks_dir = preview_dir or os.path.join(APP_DIR, f"wip_{_stable_resume_id(self.input_path)}")
+        self._encode_error = None
         try:
-            # ── PHASE 1: EXTRACTION (0% → 10%) ──
-            self.status.emit("Extracting frames...")
-            self.progress.emit(0)
-            expected_frames = info.get('total_frames', 0)
-            cmd = [ffmpeg, '-v', 'warning']
-            if self.limit_seconds:
-                cmd += ['-t', f"{info['duration']:.3f}"]
-            cmd += ['-i', self.input_path, '-fps_mode', 'cfr', *decode_filter_args(info, self.max_res)]
-            frame_pattern = os.path.join(frames_in, 'frame_%06d.bmp')
-            cmd.append(frame_pattern)
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                     creationflags=_SUBPROCESS_FLAGS)
-            # Monitor extraction progress by counting output files
-            last_count = 0
-            while proc.poll() is None:
-                if self._cancelled:
-                    proc.terminate(); proc.wait(5); return
-                time.sleep(0.3)
-                count = len(glob.glob(os.path.join(frames_in, 'frame_*.bmp')))
-                if count != last_count:
-                    last_count = count
-                    if expected_frames > 0:
-                        ext_pct = min(10, int((count / expected_frames) * 10))
-                        self.progress.emit(ext_pct)
-                        self.status.emit(f"Extracting frames... {count}/{expected_frames}")
-                        self.frame_info.emit(count, expected_frames)
-                    else:
-                        self.status.emit(f"Extracting frames... {count}")
-            stderr_out = proc.stderr.read().decode(errors='replace') if proc.stderr else ''
-            if proc.returncode != 0:
-                self.error.emit(f"FFmpeg extraction failed:\n{stderr_out[-500:]}"); return
-            frame_files = sorted(glob.glob(os.path.join(frames_in, 'frame_*.bmp')))
-            total = len(frame_files)
-            if total == 0: self.error.emit("No frames extracted."); return
-            self.progress.emit(10)
-            self.log.emit(f"Extracted {total} frames")
-
-            # Resume detection: check persistent output directory for existing frames
-            os.makedirs(persist_out, exist_ok=True)
-            if resume_frame <= 0:
-                existing_out = sorted(glob.glob(os.path.join(persist_out, 'frame_*.tiff')))
-                if existing_out and os.path.isfile(progress_file):
-                    try:
-                        with open(progress_file) as pf:
-                            pd = json.load(pf)
-                        if (pd.get('input') == self.input_path and
-                            pd.get('output') == self.output_path and
-                            pd.get('total') == total):
-                            # Validate cached frames aren't corrupt
-                            valid = 0
-                            for fp in existing_out:
-                                try:
-                                    im = Image.open(fp); im.verify(); valid += 1
-                                except Exception:
-                                    self.log.emit(f"Resume: corrupt frame detected, trimming cache")
-                                    for fp2 in existing_out[valid:]:
-                                        try: os.remove(fp2)
-                                        except Exception: pass
-                                    break
-                            if valid > 0:
-                                resume_frame = valid
-                                self.log.emit(f"Resuming from frame {resume_frame}/{total} ({valid} verified)")
-                    except Exception:
-                        pass
-                # If not resuming, clean any stale files in WIP dir
-                if resume_frame <= 0:
-                    stale = glob.glob(os.path.join(persist_out, 'frame_*.tiff'))
-                    stale += glob.glob(os.path.join(persist_out, 'frame_*.bmp'))   # clean legacy
-                    stale += glob.glob(os.path.join(persist_out, 'frame_*.png'))   # clean legacy
-                    for f in stale:
-                        try: os.remove(f)
-                        except Exception: pass
-                    if os.path.isfile(progress_file):
-                        try: os.remove(progress_file)
-                        except Exception: pass
-            # Use persistent dir for output frames instead of temp
-            frames_out = persist_out
-
-            # ── PHASE 2: MODEL LOAD (10% → 15%) ──
-            self.status.emit("Loading AI model...")
-            self.progress.emit(11)
-            engine = get_engine(self.model_key, log_fn=self.log.emit, gpu_device=self.gpu_device, fp16=self.fp16)
-            engine.reset_temporal()
-            self.progress.emit(15)
-            if self._cancelled: return
-
-            matte_only = self.output_format == 'matte'
-            flatten = FLATTEN_COLORS.get(normalize_encoder_format(self.output_format))
-            if self.edge_softness > 0 or self.mask_shift != 0 or self.temporal_smooth > 0:
-                self.log.emit(f"Refinement: edge={self.edge_softness} shift={self.mask_shift} temporal={self.temporal_smooth}")
-
-            # Compositing setup
-            bg_image = None
-            if self.bg_image_path and os.path.isfile(self.bg_image_path):
-                try:
-                    bg_image = Image.open(self.bg_image_path)
-                    bg_image.load()
-                    self.log.emit(f"Background image: {os.path.basename(self.bg_image_path)}")
-                except Exception as e:
-                    self.log.emit(f"Background image failed: {e}")
-            if self.invert_mask:
-                self.log.emit("Mask inversion: ON")
-            if self.spill_strength > 0:
-                self.log.emit(f"Spill suppression: {self.spill_strength}% ({self.spill_color})")
-            if self.shadow_strength > 0:
-                self.log.emit(f"Shadow preservation: {self.shadow_strength}%")
-            if self.bg_color is not None:
-                self.log.emit(f"Background color: {self.bg_color}")
-            if self.roi:
-                self.log.emit("ROI selection: ON")
-            if self.mask_edits:
-                self.log.emit(f"Manual mask edits: {len(self.mask_edits)} stroke(s)")
-
-            # ── PIPELINED PROCESSING ──
-            # Pre-read queue feeds PIL images ahead of inference
-            # Post-save queue writes results to disk in parallel
-            read_q = queue.Queue(maxsize=8)    # pre-decoded PIL images
-            save_q = queue.Queue(maxsize=8)    # (index, PIL result) to save
-            read_done = threading.Event()
-            save_errors = []
-            save_errors_lock = threading.Lock()
-
-            def _reader_thread():
-                """Pre-reads BMP frames into PIL Images ahead of inference."""
-                for i, fpath in enumerate(frame_files):
-                    if self._cancelled: break
-                    try:
-                        img = Image.open(fpath)
-                        img.load()
-                        read_q.put((i, img))
-                        try: os.remove(fpath)
-                        except Exception: pass
-                    except Exception as e:
-                        read_q.put((i, None))
-                read_done.set()
-
-            def _saver_thread():
-                """Writes processed frames to disk in parallel with inference.
-                Only exits when it receives the None sentinel from the main loop."""
-                while True:
-                    try:
-                        item = save_q.get(timeout=5)
-                        if item is None: break
-                        idx, result = item
-                        try:
-                            result.save(os.path.join(frames_out, f'frame_{idx+1:06d}.tiff'), 'TIFF')
-                        except Exception as e:
-                            with save_errors_lock:
-                                save_errors.append(f"Save error frame {idx}: {e}")
-                        save_q.task_done()
-                    except queue.Empty:
-                        if self._cancelled:
-                            break
-
-            # Start pipeline threads
-            reader = threading.Thread(target=_reader_thread, daemon=True)
-            saver = threading.Thread(target=_saver_thread, daemon=True)
-            reader.start()
-            saver.start()
-
-            self.status.emit("Removing backgrounds...")
-            t0 = time.time(); preview_every = max(1, total // 30)
-            last_mask_img = None  # L-mode PIL mask for frame skip
-            last_result = None   # last fully composited result for null-frame fallback
-            last_inferred_idx = -1
-            os.makedirs(APP_DIR, exist_ok=True)
-
-            # Progress mapping: AI processing occupies 15% → 90% of the bar
-            _PHASE3_START, _PHASE3_END = 15, 90
-
-            # Pre-resize background image to frame dimensions once
-            if bg_image is not None:
-                bg_image = bg_image.convert('RGB').resize((sw, sh), Image.Resampling.LANCZOS)
-
-            for frame_num in range(total):
-                if self._cancelled: self.log.emit("Cancelled"); break
-
-                try:
-                    idx, img = read_q.get(timeout=30)
-                except queue.Empty:
-                    self.log.emit(f"Timeout reading frame {frame_num}"); break
-
-                if img is None:
-                    if last_result is not None:
-                        save_q.put((idx, last_result.copy()))
-                    continue
-
-                # Resume: skip already-processed frames
-                if frame_num < resume_frame:
-                    out_frame = os.path.join(frames_out, f'frame_{idx+1:06d}.tiff')
-                    if os.path.isfile(out_frame):
-                        pct = _PHASE3_START + int(((frame_num + 1) / total) * (_PHASE3_END - _PHASE3_START))
-                        self.progress.emit(pct)
-                        continue
-                    else:
-                        self.log.emit(f"Resume: frame {frame_num} missing, processing from here")
-                        resume_frame = 0
-
-                should_infer = (self.frame_skip <= 1 or frame_num % self.frame_skip == 0
-                                or frame_num == total - 1 or last_mask_img is None)
-
-                if should_infer:
-                    # Get raw mask
-                    mask = engine.predict_mask(img, self.roi)
-                    if self.edge_softness > 0 or self.mask_shift != 0 or self.temporal_smooth > 0:
-                        mask = engine.refine_mask(mask, self.edge_softness,
-                                                  self.mask_shift, self.temporal_smooth)
-                    if self.mask_edits:
-                        mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
-                    last_mask_img = mask
-                    last_inferred_idx = frame_num
-                else:
-                    mask = last_mask_img
-
-                result, current_mask = AlphaCutEngine.render(
-                    img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
-                    self.spill_color, self.bg_color, bg_image, flatten)
-                if matte_only:
-                    result = current_mask.convert('RGB')
-
-                save_q.put((idx, result))
-                last_result = result
-
-                pct = _PHASE3_START + int(((frame_num + 1) / total) * (_PHASE3_END - _PHASE3_START))
-                self.progress.emit(pct); self.frame_info.emit(frame_num + 1, total)
-                elapsed = time.time() - t0
-                if frame_num > 2:
-                    spd = (frame_num + 1) / elapsed; eta = (total - frame_num - 1) / spd
-                    skip_tag = f" [skip {self.frame_skip}x]" if self.frame_skip > 1 else ""
-                    self.status.emit(f"Frame {frame_num+1}/{total} | {spd:.1f} fps{skip_tag} | ETA {_ftime(eta)}")
-                if frame_num % preview_every == 0:
-                    try: self.preview.emit(pil_to_qimage(result if not matte_only else result.convert('RGBA')))
-                    except Exception: pass
-
-                # Periodic memory monitoring + progress save
-                if frame_num % 50 == 0:
-                    mem = get_memory_usage()
-                    if mem['ram_pct'] > 0:
-                        self.memory_update.emit(mem['ram_pct'])
-                        if mem['ram_pct'] > 90:
-                            self.log.emit(f"WARNING: RAM at {mem['ram_pct']:.0f}%")
-                    # Save progress for resume on crash/cancel
-                    try:
-                        with open(progress_file, 'w') as pf:
-                            json.dump({'input': self.input_path, 'output': self.output_path,
-                                       'total': total, 'last_frame': frame_num}, pf)
-                    except Exception: pass
-
-            # Signal saver to stop and wait
-            save_q.put(None)
-            saver.join(timeout=30)
-            reader.join(timeout=10)
-
-            if save_errors:
-                for e in save_errors[:5]: self.log.emit(e)
-
-            if self._cancelled: return
-
-            # Clean up resume progress file on successful completion
-            try:
-                if os.path.isfile(progress_file): os.remove(progress_file)
-            except Exception: pass
-
-            et = time.time() - t0
-            inferred = total if self.frame_skip <= 1 else (total + self.frame_skip - 1) // self.frame_skip
-            self.log.emit(f"Processed {total} frames ({inferred} inferred) in {_ftime(et)} ({total/max(et,0.1):.1f} fps)")
-
-            # ── PHASE 4: ENCODING (90% → 100%) ──
+            self._load_background((sw, sh))
+            total = self._make_masks(ffmpeg, masks_dir, info)
             self.status.emit("Encoding output...")
-            self.progress.emit(90)
-            self._encode_error = None
-            out = self._encode(ffmpeg, frames_out, fps, info, total)
-
-            # Clean up persistent WIP directory after encoding
-            try:
-                if os.path.isdir(persist_out): shutil.rmtree(persist_out, ignore_errors=True)
-            except Exception: pass
-
+            out = self._encode(ffmpeg, masks_dir, fps, info, total)
             if out and (os.path.isfile(out) or os.path.isdir(out)):
+                shutil.rmtree(masks_dir, ignore_errors=True)
+                self.progress.emit(100)
                 if os.path.isfile(out): self.log.emit(f"Output: {out} ({os.path.getsize(out)/(1024*1024):.1f} MB)")
                 else: self.log.emit(f"Output: {out}")
                 self.finished.emit(out)
             elif not self._encode_error:
                 self.error.emit("Encoding failed.")
-        finally: shutil.rmtree(tmp_dir, ignore_errors=True)
+        except JobCancelled:
+            self.log.emit("Cancelled")
+        except (JobError, OSError) as e:
+            if os.path.isfile(_mask_path(masks_dir, 0)) and not preview_dir:
+                self.log.emit("Finished masks are kept. Start the same job again to continue from there.")
+            self.error.emit(str(e))
+        finally:
+            if preview_dir: shutil.rmtree(preview_dir, ignore_errors=True)
+
+    def _load_background(self, size):
+        if not self.bg_image_path:
+            return
+        try:
+            with Image.open(self.bg_image_path) as img:
+                self._bg_image = img.convert('RGB').resize(size, Image.Resampling.LANCZOS)
+        except OSError as e:
+            raise JobError(f"The background image can't be opened: {e}") from None
+        self.log.emit(f"Background image: {os.path.basename(self.bg_image_path)}")
+
+    def _mask_settings(self):
+        """Everything that changes a mask. Saved masks are reused only when all of it matches."""
+        settings = {
+            'version': APP_VERSION, 'source': _file_stamp(self.input_path),
+            'model': None if self.chroma else self.model_key, 'chroma': self.chroma,
+            'max_res': self.max_res, 'edge': self.edge_softness, 'shift': self.mask_shift,
+            'temporal': self.temporal_smooth, 'frame_skip': self.frame_skip, 'fp16': self.fp16,
+            'roi': self.roi, 'mask_edits': self.mask_edits,
+        }
+        return json.loads(json.dumps(settings, default=str))
+
+    def _saved_masks(self, masks_dir, settings):
+        """Return (finished masks, frame total) from an earlier run. The total is 0 until all are done."""
+        try:
+            with open(os.path.join(masks_dir, 'job.json'), encoding='utf-8') as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return 0, 0
+        if saved.get('settings') != settings:
+            self.log.emit("The source or settings changed since this job was interrupted, so it starts over.")
+            return 0, 0
+        done = 0
+        while os.path.isfile(_mask_path(masks_dir, done)):
+            done += 1
+        # A power cut can leave the newest files empty.
+        while done:
+            try:
+                self._open_mask(masks_dir, done - 1); break
+            except JobError:
+                done -= 1
+        total = saved.get('total', 0)
+        return done, total if done == total else 0
+
+    def _open_mask(self, masks_dir, index):
+        path = _mask_path(masks_dir, index)
+        try:
+            with Image.open(path) as img:
+                return img.convert('L')
+        except OSError:
+            try: os.remove(path)
+            except OSError: pass
+            raise JobError(f"The saved mask for frame {index + 1} is damaged. Start the job again to redo it.") from None
+
+    def _render(self, img, mask):
+        flatten = FLATTEN_COLORS.get(normalize_encoder_format(self.output_format))
+        result, final_mask = AlphaCutEngine.render(
+            img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
+            self.spill_color, self.bg_color, self._bg_image, flatten)
+        return final_mask.convert('RGB') if self.output_format == 'matte' else result
+
+    def _make_masks(self, ffmpeg, masks_dir, info):
+        """Save one mask per frame and return the number of frames."""
+        settings = self._mask_settings()
+        done, total = self._saved_masks(masks_dir, settings)
+        if total:
+            self.log.emit(f"All {total} masks are already finished, going straight to encoding")
+            return total
+        if done:
+            self.log.emit(f"Continuing after frame {done}")
+        else:
+            shutil.rmtree(masks_dir, ignore_errors=True)
+        os.makedirs(masks_dir, exist_ok=True)
+        job_file = os.path.join(masks_dir, 'job.json')
+        _save_json(job_file, {'settings': settings})
+
+        self.status.emit("Loading AI model..." if not self.chroma else "Reading the screen color...")
+        self.progress.emit(1)
+        engine = job_engine(self.model_key, self.chroma, self.log.emit, self.gpu_device, self.fp16)
+        engine.reset_temporal()
+        self.progress.emit(5)
+
+        refine = self.edge_softness > 0 or self.mask_shift != 0 or self.temporal_smooth > 0
+        if refine:
+            self.log.emit(f"Refinement: edge={self.edge_softness} shift={self.mask_shift} temporal={self.temporal_smooth}")
+        if self.invert_mask:
+            self.log.emit("Mask inversion: ON")
+        if self.spill_strength > 0:
+            self.log.emit(f"Spill suppression: {self.spill_strength}% ({self.spill_color})")
+        if self.shadow_strength > 0:
+            self.log.emit(f"Shadow preservation: {self.shadow_strength}%")
+        if self.bg_color is not None:
+            self.log.emit(f"Background color: {self.bg_color}")
+        if self.roi:
+            self.log.emit("ROI selection: ON")
+        if self.mask_edits:
+            self.log.emit(f"Manual mask edits: {len(self.mask_edits)} stroke(s)")
+
+        mask = None
+        if done:
+            # Pick up the state the interrupted run had, so the join doesn't show.
+            mask = self._open_mask(masks_dir, done - 1)
+            if self.temporal_smooth > 0:
+                inferred = range(0, done, self.frame_skip)[-self.temporal_smooth:]
+                engine.remember_masks([self._open_mask(masks_dir, i) for i in inferred])
+
+        self.status.emit("Removing backgrounds...")
+        started = time.time(); inferred = 0
+        expected = info['total_frames']; preview_every = max(1, expected // 30)
+        with FrameReader(ffmpeg, self.input_path, info, self.max_res, self.limit_seconds and info['duration']) as reader:
+            for index, (img, is_last) in enumerate(_with_last_flag(reader)):
+                if self._cancelled: raise JobCancelled
+                total = index + 1
+                expected = max(expected, total)
+                if index < done:
+                    continue
+                if mask is None or is_last or index % self.frame_skip == 0:
+                    mask = engine.predict_mask(img, self.roi)
+                    if refine:
+                        mask = engine.refine_mask(mask, self.edge_softness, self.mask_shift, self.temporal_smooth)
+                    if self.mask_edits:
+                        mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
+                    inferred += 1
+                path = _mask_path(masks_dir, index)
+                mask.save(path + '.part', 'PNG', compress_level=1)
+                os.replace(path + '.part', path)
+
+                self.progress.emit(5 + int(total / expected * 75)); self.frame_info.emit(total, expected)
+                made = total - done
+                if made > 3:
+                    speed = made / max(time.time() - started, 0.001)
+                    skip_tag = f" [skip {self.frame_skip}x]" if self.frame_skip > 1 else ""
+                    self.status.emit(f"Frame {total}/{expected} | {speed:.1f} fps{skip_tag} | ETA {_ftime((expected - total) / speed)}")
+                if _HAS_QT and index % preview_every == 0:
+                    self.preview.emit(pil_to_qimage(self._render(img, mask)))
+                if index % 50 == 0:
+                    mem = get_memory_usage()
+                    if mem['ram_pct'] > 0:
+                        self.memory_update.emit(mem['ram_pct'])
+                        if mem['ram_pct'] > 90:
+                            self.log.emit(f"WARNING: RAM at {mem['ram_pct']:.0f}%")
+        if not total:
+            raise JobError("No frames could be read from this video.")
+        if total < info['total_frames'] * 0.95:
+            self.log.emit(f"WARNING: The video ended early. {total} of about {info['total_frames']} frames could be read.")
+        _save_json(job_file, {'settings': settings, 'total': total})
+        elapsed = time.time() - started
+        self.log.emit(f"Processed {total - done} frames ({inferred} inferred) in {_ftime(elapsed)} ({(total - done)/max(elapsed,0.1):.1f} fps)")
+        return total
+
+    def _finished_frames(self, ffmpeg, masks_dir, info, total):
+        """Yield the finished frames, built from the source video and the saved masks."""
+        count = 0
+        with FrameReader(ffmpeg, self.input_path, info, self.max_res, self.limit_seconds and info['duration']) as reader:
+            for img in reader:
+                if self._cancelled: raise JobCancelled
+                yield self._render(img, self._open_mask(masks_dir, count))
+                count += 1
+                self.progress.emit(80 + int(count / total * 19))
+                self.status.emit(f"Encoding {self.output_format}... {count}/{total}")
+                if count == total:
+                    return
+        raise JobError(f"Only {count} of {total} frames could be read again from the source video.")
 
     def _encode(self, ffmpeg, frames_dir, fps, info, total_frames=0):
-        pat = os.path.join(frames_dir, 'frame_%06d.tiff'); fmt = self.output_format
-        q = self.quality  # 0-100 scale
+        """Write the output file. *frames_dir* holds the saved masks."""
+        fmt = self.output_format; q = self.quality  # 0-100 scale
+        base = os.path.splitext(self.output_path)[0]
+        size = scaled_size(info['width'], info['height'], self.max_res)
+        frames = self._finished_frames(ffmpeg, frames_dir, info, total_frames)
 
         if fmt == 'png_seq':
             out_dir = self.output_path
-            if os.path.splitext(out_dir)[1] != '': out_dir = os.path.splitext(out_dir)[0] + '_frames'
+            if os.path.splitext(out_dir)[1] != '': out_dir = base + '_frames'
             os.makedirs(out_dir, exist_ok=True)
-            tiff_files = sorted(glob.glob(os.path.join(frames_dir, 'frame_*.tiff')))
-            for i, f in enumerate(tiff_files):
-                out_name = os.path.splitext(os.path.basename(f))[0] + '.png'
-                Image.open(f).save(os.path.join(out_dir, out_name), 'PNG')
-                if len(tiff_files) > 0:
-                    pct = 90 + int(((i + 1) / len(tiff_files)) * 10)
-                    self.progress.emit(pct)
-                    self.status.emit(f"Saving PNG {i+1}/{len(tiff_files)}")
-            self.progress.emit(100)
+            for i, frame in enumerate(frames):
+                frame.save(os.path.join(out_dir, f'frame_{i+1:06d}.png'), 'PNG')
             return out_dir
 
-        if fmt == 'fg_alpha':
-            tiff_files = sorted(glob.glob(os.path.join(frames_dir, 'frame_*.tiff')))
-            if not tiff_files:
-                self.error.emit("No frames found for FG+Alpha export."); return None
-            n = len(tiff_files)
-            base = os.path.splitext(self.output_path)[0]
-            fg_dir = tempfile.mkdtemp(prefix='alphacut_fg_')
-            alpha_dir = tempfile.mkdtemp(prefix='alphacut_alpha_')
-            try:
-                self.status.emit("Splitting FG + Alpha frames...")
-                for i, f in enumerate(tiff_files):
-                    try:
-                        img = Image.open(f); img.load()
-                        rgba = img.convert('RGBA')
-                        r, g, b, a = rgba.split()
-                        Image.merge('RGB', (r, g, b)).save(os.path.join(fg_dir, f'frame_{i+1:06d}.bmp'), 'BMP')
-                        a.convert('RGB').save(os.path.join(alpha_dir, f'frame_{i+1:06d}.bmp'), 'BMP')
-                    except Exception as e:
-                        self.log.emit(f"FG+Alpha split error frame {i}: {e}")
-                    if i % 30 == 0 or i == n - 1:
-                        pct = 90 + int(((i + 1) / n) * 4)
-                        self.progress.emit(pct)
-                        self.status.emit(f"Splitting FG+Alpha {i+1}/{n}")
-                codec_args, pix_fmt, _ = video_codec_args('mp4', q)
-                encode_args = ['-vf', encode_color_filter(pix_fmt), *codec_args]
-                fg_out = base + '_fg.mp4'
-                fg_pat = os.path.join(fg_dir, 'frame_%06d.bmp')
-                cmd_fg = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', fg_pat,
-                          *encode_args, fg_out]
-                self.status.emit("Encoding foreground...")
-                proc_fg = subprocess.run(cmd_fg, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
-                if proc_fg.returncode != 0:
-                    self.log.emit(f"FG encode failed (exit {proc_fg.returncode}): {proc_fg.stderr[-400:] if proc_fg.stderr else ''}")
-                    self.error.emit("FG+Alpha encode failed: foreground encoding error."); return None
-                alpha_out = base + '_alpha.mp4'
-                alpha_pat = os.path.join(alpha_dir, 'frame_%06d.bmp')
-                cmd_alpha = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', alpha_pat,
-                             *encode_args, alpha_out]
-                self.status.emit("Encoding alpha matte...")
-                proc_alpha = subprocess.run(cmd_alpha, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
-                if proc_alpha.returncode != 0:
-                    self.log.emit(f"Alpha encode failed (exit {proc_alpha.returncode}): {proc_alpha.stderr[-400:] if proc_alpha.stderr else ''}")
-                    self.error.emit("FG+Alpha encode failed: alpha matte encoding error."); return None
-                if self.keep_audio and info.get('has_audio'):
-                    fg_with_audio = base + '_fg_audio.mp4'
-                    cmd_audio = [ffmpeg, '-y', '-v', 'warning', '-i', fg_out, '-i', self.input_path,
-                                 '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac',
-                                 '-t', f"{n / fps:.6f}", fg_with_audio]
-                    proc = subprocess.run(cmd_audio, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
-                    if proc.returncode == 0:
-                        os.replace(fg_with_audio, fg_out)
-                    else:
-                        self.log.emit(f"WARNING: audio could not be added: {proc.stderr[-400:].decode(errors='replace')}")
-                        try: os.remove(fg_with_audio)
-                        except Exception: pass
-                self.progress.emit(100)
-                self.log.emit(f"FG+Alpha pair: {os.path.basename(fg_out)} + {os.path.basename(alpha_out)}")
-                return fg_out
-            finally:
-                shutil.rmtree(fg_dir, ignore_errors=True)
-                shutil.rmtree(alpha_dir, ignore_errors=True)
-
-        def _check_animation_memory_budget(tiff_files, label):
-            if not tiff_files:
-                return False
-            try:
-                first = Image.open(tiff_files[0])
-                width, height = first.size
-                first.close()
-            except Exception as e:
-                self.error.emit(f"Cannot inspect {label} frames for memory estimate: {e}")
-                return False
-            estimate_mb = estimate_animation_memory_mb(len(tiff_files), width, height, fmt)
+        def _check_animation_memory_budget(label):
+            estimate_mb = estimate_animation_memory_mb(total_frames, *size, fmt)
             limit_mb = animated_export_memory_limit_mb()
             msg = _trf(
                 "error.animation_memory_limit",
@@ -2242,117 +2252,54 @@ class ProcessingWorker(QThread):
             return True
 
         if fmt == 'webp_anim':
-            tiff_files = sorted(glob.glob(os.path.join(frames_dir, 'frame_*.tiff')))
-            if not tiff_files:
-                self.error.emit("No frames found for animated WebP."); return None
-            n = len(tiff_files)
-            out_file = os.path.splitext(self.output_path)[0] + '.webp'
-            if not _check_animation_memory_budget(tiff_files, "Animated WebP"):
+            if not _check_animation_memory_budget("Animated WebP"):
                 return None
-            if n > 300:
-                self.log.emit(f"INFO: Animated WebP with {n} frames: large clips may use significant RAM. Consider WebM VP9+Alpha for videos > 10s.")
-            self.status.emit("Building animated WebP...")
-            frames_pil = []
-            for i, f in enumerate(tiff_files):
-                try:
-                    img = Image.open(f); img.load(); frames_pil.append(img.convert('RGBA'))
-                except Exception as e:
-                    self.log.emit(f"Frame {i} skipped: {e}")
-                if i % 30 == 0 or i == n - 1:
-                    pct = 90 + int(((i + 1) / n) * 9)
-                    self.progress.emit(pct)
-                    self.status.emit(f"Building animated WebP {i+1}/{n}")
-                if self._cancelled: return None
-            if not frames_pil:
-                self.error.emit("No valid frames for animated WebP."); return None
-            duration_ms = max(1, int(1000 / fps))
-            webp_q = max(1, min(100, q))
+            if total_frames > 300:
+                self.log.emit(f"INFO: Animated WebP with {total_frames} frames: large clips may use significant RAM. Consider WebM VP9+Alpha for videos > 10s.")
+            frames_pil = [frame.convert('RGBA') for frame in frames]
             self.status.emit("Saving animated WebP...")
             frames_pil[0].save(
-                out_file, save_all=True, append_images=frames_pil[1:],
-                duration=duration_ms, loop=0, lossless=False, quality=webp_q, method=4)
-            self.progress.emit(100)
-            return out_file
+                base + '.webp', save_all=True, append_images=frames_pil[1:],
+                duration=_frame_durations(total_frames, fps, 1), loop=0, lossless=False,
+                quality=max(1, q), method=4)
+            return base + '.webp'
 
         if fmt == 'gif_anim':
-            tiff_files = sorted(glob.glob(os.path.join(frames_dir, 'frame_*.tiff')))
-            if not tiff_files:
-                self.error.emit("No frames found for animated GIF."); return None
-            n = len(tiff_files)
-            out_file = os.path.splitext(self.output_path)[0] + '.gif'
-            if not _check_animation_memory_budget(tiff_files, "Animated GIF"):
+            if not _check_animation_memory_budget("Animated GIF"):
                 return None
-            if n > 150:
-                self.log.emit(f"INFO: Animated GIF with {n} frames: GIF is limited to 256 colours; consider WebM VP9+Alpha for longer clips.")
-            self.status.emit("Building animated GIF...")
-            frames_gif = []
-            for i, f in enumerate(tiff_files):
-                try:
-                    img = Image.open(f); img.load()
-                    frames_gif.append(_rgba_to_gif_frame(img.convert('RGBA')))
-                except Exception as e:
-                    self.log.emit(f"Frame {i} skipped: {e}")
-                if i % 30 == 0 or i == n - 1:
-                    pct = 90 + int(((i + 1) / n) * 9)
-                    self.progress.emit(pct)
-                    self.status.emit(f"Building animated GIF {i+1}/{n}")
-                if self._cancelled: return None
-            if not frames_gif:
-                self.error.emit("No valid frames for animated GIF."); return None
-            duration_ms = max(1, int(1000 / fps))
+            if total_frames > 150:
+                self.log.emit(f"INFO: Animated GIF with {total_frames} frames: GIF is limited to 256 colours; consider WebM VP9+Alpha for longer clips.")
+            frames_gif = [_rgba_to_gif_frame(frame.convert('RGBA')) for frame in frames]
             self.status.emit("Saving animated GIF...")
             frames_gif[0].save(
-                out_file, save_all=True, append_images=frames_gif[1:],
-                duration=duration_ms, loop=0, disposal=2, optimize=False)
-            self.progress.emit(100)
-            return out_file
+                base + '.gif', save_all=True, append_images=frames_gif[1:],
+                duration=_frame_durations(total_frames, fps, 10), loop=0, disposal=2, optimize=False)
+            return base + '.gif'
 
-        out_file = os.path.splitext(self.output_path)[0] + format_extension(fmt)
         try:
-            codec_args, pix_fmt, note = video_codec_args(fmt, q)
+            codec_args, pix_fmt, note = video_codec_args('mp4' if fmt == 'fg_alpha' else fmt, q)
         except ValueError as e:
-            self.error.emit(str(e)); return None
-        self.log.emit(f"{fmt} quality: {note}")
-        cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat]
-        with_audio = self.keep_audio and info.get('has_audio') and fmt != 'matte'
-        if with_audio:
-            cmd += ['-i', self.input_path]
-        cmd += ['-map', '0:v', '-vf', encode_color_filter(pix_fmt), *codec_args]
-        if with_audio:
-            cmd += ['-map', '1:a', *audio_codec_args(fmt, info['audio_codecs'])]
-            if total_frames > 0:
-                cmd += ['-t', f"{total_frames / fps:.6f}"]
-        # Add -progress pipe:1 for real-time encode progress
-        cmd += ['-progress', 'pipe:1', out_file]
-        self.log.emit(f"Encoding: {fmt}...")
-        duration = info.get('duration', 0)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 creationflags=_SUBPROCESS_FLAGS, text=True)
-        while proc.poll() is None:
-            if self._cancelled:
-                proc.terminate(); proc.wait(5); return out_file
-            line = proc.stdout.readline().strip() if proc.stdout else ''
-            if line.startswith('frame='):
-                try:
-                    enc_frame = int(line.split('=')[1])
-                    if total_frames > 0:
-                        enc_pct = 90 + min(10, int((enc_frame / total_frames) * 10))
-                        self.progress.emit(enc_pct)
-                        self.status.emit(f"Encoding {fmt}... {enc_frame}/{total_frames}")
-                except (ValueError, IndexError):
-                    pass
-            elif line.startswith('out_time_us=') and duration > 0:
-                try:
-                    us = int(line.split('=')[1])
-                    enc_pct = 90 + min(10, int((us / (duration * 1_000_000)) * 10))
-                    self.progress.emit(enc_pct)
-                except (ValueError, IndexError):
-                    pass
-        stderr_out = proc.stderr.read() if proc.stderr else ''
-        if proc.returncode != 0:
-            self.log.emit(f"FFmpeg: {stderr_out[-400:]}")
-            return None
-        self.progress.emit(100)
+            raise JobError(str(e)) from None
+        self.log.emit(f"Encoding: {fmt} ({note})")
+        video_args = ['-vf', encode_color_filter(pix_fmt), *codec_args]
+        audio = {}
+        if self.keep_audio and info.get('has_audio') and fmt != 'matte':
+            audio = {'audio_path': self.input_path,
+                     'audio_args': [*audio_codec_args(fmt, info['audio_codecs']), '-t', f"{total_frames / fps:.6f}"]}
+
+        if fmt == 'fg_alpha':
+            with (FrameWriter(ffmpeg, base + '_fg.mp4', 'RGB', size, fps, video_args, **audio) as fg,
+                  FrameWriter(ffmpeg, base + '_alpha.mp4', 'RGB', size, fps, video_args) as alpha):
+                for frame in frames:
+                    fg.write(frame.convert('RGB'))
+                    alpha.write(frame.getchannel('A').convert('RGB'))
+            self.log.emit(f"FG+Alpha pair: {os.path.basename(base)}_fg.mp4 + {os.path.basename(base)}_alpha.mp4")
+            return base + '_fg.mp4'
+
+        out_file = base + format_extension(fmt)
+        with FrameWriter(ffmpeg, out_file, 'RGB' if fmt == 'matte' else 'RGBA', size, fps, video_args, **audio) as writer:
+            for frame in frames:
+                writer.write(frame)
         return out_file
 
 
@@ -2429,6 +2376,8 @@ class BatchWorker(QThread):
                     allow_large_animation=job.get('allow_large_animation', False))
 
             worker_errors = []
+            finished_paths = []
+            worker.finished.connect(finished_paths.append)
 
             def _record_worker_error(msg, idx=i, errors=worker_errors):
                 detail = str(msg)
@@ -2450,14 +2399,10 @@ class BatchWorker(QThread):
                 if self._cancelled:
                     self.job_error.emit(i, "Cancelled")
                 else:
-                    # Check if output exists
-                    out = job['output']
-                    if not is_image and job['format'] != 'png_seq':
-                        out = os.path.splitext(out)[0] + format_extension(job['format'])
                     if worker_errors:
                         self.job_error.emit(i, worker_errors[-1])
-                    elif os.path.exists(out):
-                        self.job_finished.emit(i, out)
+                    elif finished_paths:
+                        self.job_finished.emit(i, finished_paths[-1])
                         completed += 1
                     else:
                         self.job_error.emit(i, "No output produced")
@@ -2465,120 +2410,6 @@ class BatchWorker(QThread):
                 self.job_error.emit(i, str(e))
 
         self.all_done.emit(completed, len(self.jobs))
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# CHROMA KEY WORKER
-# ═══════════════════════════════════════════════════════════════════════════════
-class ChromaKeyWorker(QThread):
-    """FFmpeg-based chroma-key removal: faster than AI for solid-colour backgrounds."""
-    progress = pyqtSignal(int)
-    status   = pyqtSignal(str)
-    log      = pyqtSignal(str)
-    error    = pyqtSignal(str)
-    finished = pyqtSignal(object)   # output_path or None
-
-    def __init__(self, input_path, output_path, fmt, chroma_color,
-                 similarity, blend, quality=75, keep_audio=True, parent=None):
-        super().__init__(parent)
-        self.input_path   = input_path
-        self.output_path  = output_path
-        self.fmt          = fmt
-        self.chroma_color = chroma_color   # 'green' or 'blue'
-        self.similarity   = similarity
-        self.blend        = blend
-        self.quality      = quality
-        self.keep_audio   = keep_audio
-        self._cancelled   = False
-        self._proc        = None
-
-    def cancel(self):
-        self._cancelled = True
-        if self._proc is not None:
-            try: self._proc.terminate()
-            except Exception: pass
-
-    def run(self):
-        ffmpeg = find_ffmpeg()
-        if not ffmpeg:
-            self.error.emit("FFmpeg not found."); self.finished.emit(None); return
-
-        info = get_video_info(self.input_path)
-        if not info:
-            self.error.emit("Could not probe video."); self.finished.emit(None); return
-
-        fps      = info.get('fps', 25.0)
-        duration = info.get('duration', 0.0)
-        q        = max(0, min(100, self.quality))
-
-        fmt = self.fmt
-        key = [f for f in (
-            source_color_filter(info),
-            'format=yuva444p',
-            f"chromakey=color={self.chroma_color}:similarity={self.similarity:.3f}:blend={self.blend:.3f}",
-        ) if f]
-
-        # Build output path with correct extension
-        out = os.path.splitext(self.output_path)[0] + format_extension(fmt)
-
-        self.status.emit(f"Chroma-key removal ({self.chroma_color}) → {fmt}…")
-
-        if fmt == 'png_seq':
-            out_dir = os.path.splitext(self.output_path)[0] + '_frames'
-            os.makedirs(out_dir, exist_ok=True)
-            frame_pattern = os.path.join(out_dir, 'frame_%06d.png')
-            cmd = [ffmpeg, '-i', self.input_path, '-vf', ','.join([*key, 'format=rgba'])]
-            out = out_dir
-            target = frame_pattern
-        else:
-            try:
-                codec_args, pix_fmt, _ = video_codec_args(fmt, q)
-            except ValueError as e:
-                self.error.emit(str(e)); self.finished.emit(None); return
-            key.append('alphaextract' if fmt == 'matte' else 'format=gbrap')
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', ','.join([*key, encode_color_filter(pix_fmt)]), *codec_args]
-            target = out
-        cmd += ['-y', '-progress', 'pipe:1', '-nostats', target]
-
-        if self.keep_audio and info.get('has_audio') and fmt not in ('png_seq', 'matte'):
-            cmd[-1:-1] = ['-map', '0:v:0', '-map', '0:a', *audio_codec_args(fmt, info['audio_codecs'])]
-        else:
-            cmd.insert(-1, '-an')
-
-        try:
-            self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding='utf-8', errors='replace')
-            total_frames = max(1, int(duration * fps))
-            current_frame = 0
-            for line in self._proc.stdout:
-                if self._cancelled:
-                    break
-                line = line.strip()
-                if line.startswith('frame='):
-                    try: current_frame = int(line.split('=')[1])
-                    except ValueError: pass
-                    pct = min(99, int((current_frame / total_frames) * 100))
-                    self.progress.emit(pct)
-                elif '=' not in line and line:
-                    self.log.emit(line)
-            self._proc.wait()
-            rc = self._proc.returncode
-        except Exception as e:
-            self.error.emit(f"Chroma-key failed: {e}"); self.finished.emit(None); return
-
-        if self._cancelled:
-            try:
-                if os.path.isfile(out): os.remove(out)
-            except Exception: pass
-            self.finished.emit(None); return
-
-        if rc != 0:
-            self.error.emit(f"FFmpeg exited {rc} during chroma-key."); self.finished.emit(None); return
-
-        self.progress.emit(100)
-        self.finished.emit(out)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2636,8 +2467,9 @@ class PreviewFrameWorker(QThread):
     def __init__(self, input_path, model_key, max_res, edge_softness=0, mask_shift=0, seek_pct=0.1,
                  invert_mask=False, spill_strength=0, spill_color='green',
                  shadow_strength=0, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
-                 gpu_device=-1, fp16=False):
+                 gpu_device=-1, fp16=False, chroma=None):
         super().__init__()
+        self.chroma = chroma
         self.input_path = input_path; self.model_key = model_key
         self.max_res = max_res; self.edge_softness = edge_softness
         self.mask_shift = mask_shift; self.seek_pct = seek_pct
@@ -2677,9 +2509,9 @@ class PreviewFrameWorker(QThread):
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode != 0 or not os.path.isfile(tmp): self.error.emit("Failed to extract frame."); return
                 img = Image.open(tmp)
-            self.status.emit("Running AI model...")
-            engine = get_engine(self.model_key, log_fn=lambda m: self.status.emit(m),
-                                gpu_device=self.gpu_device, fp16=self.fp16)
+            self.status.emit("Running AI model..." if not self.chroma else "Keying the screen...")
+            engine = job_engine(self.model_key, self.chroma, lambda m: self.status.emit(m),
+                                self.gpu_device, self.fp16)
 
             # Full compositing pipeline (mirrors ProcessingWorker)
             mask = engine.predict_mask(img, self.roi)
@@ -2903,7 +2735,7 @@ class QuickPreviewWorker(QThread):
                  edge_softness=0, mask_shift=0, temporal_smooth=0, keep_audio=False,
                  frame_skip=1, invert_mask=False, spill_strength=0, spill_color='green',
                  shadow_strength=0, bg_color=None, bg_image_path=None, quality=70,
-                 roi=None, mask_edits=None, gpu_device=-1, fp16=False, duration=10):
+                 roi=None, mask_edits=None, gpu_device=-1, fp16=False, duration=10, chroma=None):
         super().__init__()
         self.input_path = input_path; self.output_path = output_path
         self.model_key = model_key; self.output_format = output_format
@@ -2916,6 +2748,7 @@ class QuickPreviewWorker(QThread):
         self.quality = quality; self.roi = roi; self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
         self.fp16 = fp16; self.duration = duration
+        self.chroma = chroma
         self._cancelled = False
         self._worker = None
 
@@ -2938,19 +2771,16 @@ class QuickPreviewWorker(QThread):
                 shadow_strength=self.shadow_strength, bg_color=self.bg_color,
                 bg_image_path=self.bg_image_path, quality=self.quality,
                 roi=self.roi, mask_edits=self.mask_edits, gpu_device=self.gpu_device,
-                fp16=self.fp16, limit_seconds=self.duration)
+                fp16=self.fp16, limit_seconds=self.duration, chroma=self.chroma)
             self._worker = worker
+            if self._cancelled: return
             worker.progress.connect(self.progress.emit)
             worker.status.connect(self.status.emit)
             worker.log.connect(self.log.emit)
             worker.preview.connect(self.preview.emit)
             worker.error.connect(self.error.emit)
+            worker.finished.connect(self.finished.emit)
             worker._process()
-            out = os.path.splitext(self.output_path)[0] + format_extension(fmt)
-            if not self._cancelled and os.path.exists(out):
-                self.finished.emit(out)
-            elif not self._cancelled:
-                self.error.emit("Quick preview did not produce an output file.")
         except Exception as e:
             if not self._cancelled:
                 self.error.emit(f"{type(e).__name__}: {e}")
@@ -4747,7 +4577,7 @@ class AlphaCutWindow(QMainWindow):
             spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(),
-            fp16=self.chk_fp16.isChecked())
+            fp16=self.chk_fp16.isChecked(), chroma=self._active_chroma())
         self._preview_worker.status.connect(lambda s: self.lbl_status.setText(s))
         self._preview_worker.result.connect(self._preview_done)
         self._preview_worker.error.connect(self._preview_err)
@@ -4811,7 +4641,8 @@ class AlphaCutWindow(QMainWindow):
             shadow_strength=comp['shadow_strength'], bg_color=comp['bg_color'],
             bg_image_path=comp['bg_image_path'], quality=self.sl_quality.value(),
             roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(),
-            fp16=self.chk_fp16.isChecked(), duration=10)
+            fp16=self.chk_fp16.isChecked(), duration=10,
+            chroma=self._active_chroma() if preview_path == self._input_path else None)
         self._quick_preview_worker.progress.connect(self.progress_bar.setValue)
         self._quick_preview_worker.status.connect(self.lbl_status.setText)
         self._quick_preview_worker.log.connect(self._log)
@@ -4846,6 +4677,10 @@ class AlphaCutWindow(QMainWindow):
             self.lbl_chroma_hint.setVisible(False)
             self.chk_use_chroma.setVisible(False)
 
+    def _active_chroma(self):
+        """Return the detected screen when the user chose to key it, else None."""
+        return self._chroma_result if self.chk_use_chroma.isChecked() else None
+
     # ── Processing ──
     def _start(self):
         if not self._input_path: return
@@ -4859,7 +4694,7 @@ class AlphaCutWindow(QMainWindow):
         fmt = self._current_format()
         pattern = self.combo_naming.currentText()
 
-        if _model_needs_download(model_key):
+        if not (self._active_chroma() and not self._batch_jobs) and _model_needs_download(model_key):
             self._download_model_then_start(model_key, fmt, pattern)
             return
 
@@ -4924,27 +4759,6 @@ class AlphaCutWindow(QMainWindow):
         self._begin_processing()
         roi, mask_edits = self._mask_controls()
         
-        # Check if chroma-key should be used instead of AI
-        if (self.chk_use_chroma.isVisible() and self.chk_use_chroma.isChecked() 
-                and self._chroma_result and not roi and not mask_edits):
-            self._worker = ChromaKeyWorker(
-                self._input_path, out, fmt,
-                self._chroma_result['color'],
-                self._chroma_result['similarity'],
-                self._chroma_result['blend'],
-                quality=self.sl_quality.value(),
-                keep_audio=self.chk_audio.isChecked())
-            self._worker.progress.connect(self.progress_bar.setValue)
-            self._worker.progress.connect(self._update_tray_progress)
-            self._worker.status.connect(self.lbl_status.setText)
-            self._worker.log.connect(self._log)
-            self._worker.finished.connect(self._done)
-            self._worker.error.connect(self._err)
-            self._worker.start()
-            return
-        if self.chk_use_chroma.isVisible() and self.chk_use_chroma.isChecked() and (roi or mask_edits):
-            self._log("ROI/mask edits active; using AI pipeline instead of chroma-key.")
-        
         comp = self._get_compositing_params()
         self._worker = ProcessingWorker(
             self._input_path, out, model_key, fmt, self.spin_res.value(),
@@ -4955,7 +4769,8 @@ class AlphaCutWindow(QMainWindow):
             spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             quality=self.sl_quality.value(), roi=roi, mask_edits=mask_edits,
-            gpu_device=self.spin_gpu.value(), fp16=self.chk_fp16.isChecked())
+            gpu_device=self.spin_gpu.value(), fp16=self.chk_fp16.isChecked(),
+            chroma=self._active_chroma())
         self._worker.progress.connect(self.progress_bar.setValue)
         self._worker.progress.connect(self._update_tray_progress)
         self._worker.frame_info.connect(lambda c, t: self.lbl_frame.setText(f"Frame {c} / {t}"))
@@ -5075,7 +4890,8 @@ class AlphaCutWindow(QMainWindow):
 
     def _err(self, msg):
         self._reset(); self.lbl_status.setText(_tr("status.error", "Error"))
-        self._log(f"\nERROR:\n{msg}"); self._toast_msg("Failed: see log", 5000)
+        self._log(f"\nERROR:\n{msg}")
+        self._toast_msg(_trf("toast.failed", "Failed: {reason}", reason=_batch_error_summary(msg)), 5000)
 
     def _reset(self):
         has_video = bool(self._batch_jobs and any(os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS for p in self._batch_jobs))
@@ -5304,40 +5120,9 @@ def run_cli(args):
             else:
                 _out(f"--chroma-key set but no solid background detected; using AI")
 
-        # Use chroma-key if detected
-        if chroma_result and args.chroma_key:
-            worker = ChromaKeyWorker(
-                inp, out, fmt, chroma_result['color'],
-                chroma_result['similarity'], chroma_result['blend'],
-                quality=args.quality, keep_audio=args.audio)
-            worker.log.connect(_out)
-            worker.status.connect(_status)
-            worker.progress.connect(_progress)
-            worker_errors = []
-            finished_paths = []
-            worker.error.connect(lambda msg: worker_errors.append(str(msg)))
-            worker.finished.connect(lambda path: finished_paths.append(path))
-            worker.run()
-            if not use_json: print()
-            finished_out = finished_paths[-1] if finished_paths else None
-            if worker_errors:
-                _error(worker_errors[-1], input_path=inp, output_path=out)
-            elif finished_out and (os.path.isfile(finished_out) or os.path.isdir(finished_out)):
-                _done(inp, finished_out)
-            else:
-                _error("No output produced.", input_path=inp, output_path=out)
-            continue
-
         if not info:
             _error(f"Cannot read video: {inp}", input_path=inp, output_path=out)
             continue
-        try:
-            engine = get_engine(model_key, log_fn=_out, gpu_device=args.gpu_device, fp16=args.fp16)
-            engine.reset_temporal()
-        except Exception as e:
-            _error(f"{type(e).__name__}: {e}", input_path=inp, output_path=out)
-            continue
-
         # Use processing worker synchronously
         worker = ProcessingWorker(
             inp, out, model_key, fmt, args.max_res,
@@ -5348,7 +5133,7 @@ def run_cli(args):
             shadow_strength=args.shadow, bg_color=bg_color,
             bg_image_path=args.bg_image, quality=args.quality,
             gpu_device=args.gpu_device, fp16=args.fp16,
-            allow_large_animation=args.allow_large_animation)
+            allow_large_animation=args.allow_large_animation, chroma=chroma_result)
         worker.log.connect(_out)
         worker.status.connect(_status)
         worker.progress.connect(_progress)
@@ -5533,7 +5318,7 @@ def run_pipe(args):
                         gpu_device=args.gpu_device, fp16=args.fp16)
     engine.reset_temporal()
 
-    cmd = [ffmpeg, '-v', 'warning', '-i', inp, '-fps_mode', 'cfr', *decode_filter_args(info, args.max_res)]
+    cmd = [ffmpeg, '-v', 'warning', '-i', inp, '-r', str(fps), *decode_filter_args(info, args.max_res)]
     cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
 
     proc = _open_pipe_decoder(cmd)
@@ -5596,7 +5381,7 @@ def build_parser():
     parser.add_argument('--fp16', action='store_true', help='Use FP16 half-precision on GPU (~2x faster, minimal quality loss)')
     parser.add_argument('--allow-large-animation', action='store_true',
                         help='Allow animated WebP/GIF exports above the RAM safety estimate')
-    parser.add_argument('--chroma-key', action='store_true', help='Use FFmpeg chroma-key instead of AI (for green/blue screen footage)')
+    parser.add_argument('--chroma-key', action='store_true', help='Key out a green or blue screen by color instead of using AI')
     parser.add_argument('--pipe', action='store_true',
                         help='Pipe raw RGBA frames to stdout (for FFmpeg stdin pipelines). '
                              'Prints frame dimensions to stderr, then streams WxHx4 bytes per frame.')

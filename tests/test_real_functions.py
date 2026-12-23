@@ -289,8 +289,8 @@ class TestAnimatedExportMemory:
         assert '--allow-large-animation' in source
         webp_src = encode_src.split("if fmt == 'webp_anim':", 1)[1].split("if fmt == 'gif_anim':", 1)[0]
         gif_src = encode_src.split("if fmt == 'gif_anim':", 1)[1].split('first = sorted', 1)[0]
-        assert webp_src.index('_check_animation_memory_budget') < webp_src.index('frames_pil = []')
-        assert gif_src.index('_check_animation_memory_budget') < gif_src.index('frames_gif = []')
+        assert webp_src.index('_check_animation_memory_budget') < webp_src.index('frames_pil = [')
+        assert gif_src.index('_check_animation_memory_budget') < gif_src.index('frames_gif = [')
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +544,7 @@ class TestBatchErrors:
         assert 'worker_errors = []' in batch_src
         assert 'worker.error.connect(_record_worker_error)' in batch_src
         assert 'self.job_error.emit(i, worker_errors[-1])' in batch_src
-        assert batch_src.index('if worker_errors:') < batch_src.index('elif os.path.exists(out):')
+        assert batch_src.index('if worker_errors:') < batch_src.index('elif finished_paths:')
 
     def test_job_table_displays_error_summary_and_tooltip(self):
         source = _read_source()

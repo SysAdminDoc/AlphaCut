@@ -106,8 +106,9 @@ def test_no_audio_strips_the_sound(media, tmp_path):
 ])
 def test_chroma_key_audio_follows_the_setting(media, tmp_path, fmt, keep, expected):
     results, errors = [], []
-    worker = AlphaCut.ChromaKeyWorker(
-        str(media('clip.mp4')), str(tmp_path / 'keyed.mp4'), fmt, 'green', 0.3, 0.1, keep_audio=keep)
+    worker = AlphaCut.ProcessingWorker(
+        str(media('clip.mp4')), str(tmp_path / 'keyed.mp4'), 'any', fmt, 0, keep_audio=keep,
+        chroma={'color': 'green', 'key': (0, 250, 0)})
     worker.finished.connect(results.append)
     worker.error.connect(errors.append)
     worker.run()

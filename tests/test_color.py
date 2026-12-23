@@ -89,8 +89,8 @@ def test_green_screen_is_pure_green(swatch, tmp_path, monkeypatch):
 @pytest.mark.parametrize('matrix', ['bt709', 'smpte170m'])
 def test_chroma_key_keeps_the_subject_color(swatch, tmp_path, matrix):
     results, errors = [], []
-    worker = AlphaCut.ChromaKeyWorker(str(swatch(matrix)), str(tmp_path / 'keyed.mov'), 'prores',
-                                      'green', 0.1, 0.0, keep_audio=False)
+    worker = AlphaCut.ProcessingWorker(str(swatch(matrix)), str(tmp_path / 'keyed.mov'), 'any', 'prores', 0,
+                                       keep_audio=False, chroma={'color': 'green', 'key': (0, 250, 0)})
     worker.finished.connect(results.append)
     worker.error.connect(errors.append)
     worker.run()
