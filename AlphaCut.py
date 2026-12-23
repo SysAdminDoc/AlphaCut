@@ -666,7 +666,11 @@ def video_codec_args(fmt, quality):
                  '-row-mt', '1', '-threads', '0'], 'yuva420p', f"CRF={crf}")
     if fmt == 'av1':
         crf = int(40 - q * 22)
-        return ['-c:v', 'libsvtav1', '-crf', str(crf), '-preset', '6', *mp4], 'yuv420p', f"CRF={crf}"
+        if _ffmpeg_has(find_ffmpeg(), 'libsvtav1', 'encoders'):
+            return ['-c:v', 'libsvtav1', '-crf', str(crf), '-preset', '6', *mp4], 'yuv420p', f"CRF={crf}"
+        # The smaller "essentials" builds of FFmpeg have only this one.
+        return (['-c:v', 'libaom-av1', '-crf', str(crf), '-b:v', '0', '-cpu-used', '6', '-row-mt', '1', *mp4],
+                'yuv420p', f"CRF={crf}, libaom")
     if fmt == 'av1_nvenc':
         level = int(42 - q * 22)
         return ['-c:v', 'av1_nvenc', '-preset', 'p4', '-cq:v', str(level), *mp4], 'yuv420p', f"level={level}"
@@ -704,10 +708,12 @@ def encode_color_filter(pix_fmt, size):
 
 
 @functools.lru_cache(maxsize=None)
-def _has_filter(ffmpeg, name):
-    """Return whether this FFmpeg was built with a filter."""
+def _ffmpeg_has(ffmpeg, name, kind='filters'):
+    """Return whether this FFmpeg was built with a filter, or with one of its other parts such as 'encoders'."""
+    if not ffmpeg:
+        return False
     try:
-        listing = subprocess.run([ffmpeg, '-hide_banner', '-filters'], stdin=subprocess.DEVNULL, capture_output=True,
+        listing = subprocess.run([ffmpeg, '-hide_banner', f'-{kind}'], stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=_FFMPEG_TIMEOUT, creationflags=_SUBPROCESS_FLAGS).stdout.decode('utf-8', 'replace')
     except (OSError, subprocess.SubprocessError):
         return False
@@ -718,7 +724,7 @@ def hdr_note(info):
     """Return what happens to an HDR video's colors, for the log, or '' for ordinary video."""
     if not info.get('hdr'):
         return ''
-    if _has_filter(find_ffmpeg(), 'zscale'):
+    if _ffmpeg_has(find_ffmpeg(), 'zscale'):
         return f"{info['hdr']} HDR video: converting to standard color (BT.709)"
     return (f"WARNING: This is {info['hdr']} HDR video and this FFmpeg can't convert it, so colors will look washed out. "
             "Install an FFmpeg build that includes the zscale filter.")
@@ -728,7 +734,7 @@ def source_color_filter(info):
     """Return the filter that makes a source's colors standard, or '' when they already are.
 
     Untagged video is read the way players read it: BT.709 for HD, BT.601 below that."""
-    if info.get('hdr') and _has_filter(find_ffmpeg(), 'zscale'):
+    if info.get('hdr') and _ffmpeg_has(find_ffmpeg(), 'zscale'):
         # 203 nits is reference white in HDR video. Mobius leaves the middle tones as they were and squeezes
         # the highlights.
         return (f"setparams=color_primaries={info['primaries'] or 'bt2020'}:colorspace={info['color_space'] or 'bt2020nc'},"
@@ -1689,7 +1695,7 @@ class AlphaCutEngine:
                             if pct >= last_pct + 10:
                                 last_pct = pct
                                 self.log(f"   {downloaded/(1024*1024):.1f}/{total/(1024*1024):.1f} MB ({pct}%)")
-            os.replace(tmp_path, path)
+            _patiently(os.replace, tmp_path, path)
             digest = _compute_sha256(path)
             if digest != expected:
                 try: os.remove(path)
@@ -2220,6 +2226,16 @@ class FrameReader:
             raise JobError(f"FFmpeg could not read the video.\n{self._messages.text()}")
 
 
+def _patiently(action, *paths):
+    """Move or delete a file that was just written. A virus scanner can hold it for a moment, so try for 2 seconds."""
+    for wait in (0.1, 0.2, 0.4, 0.6, 0.7):
+        try:
+            return action(*paths)
+        except PermissionError:
+            time.sleep(wait)
+    return action(*paths)
+
+
 class FrameWriter:
     """Encodes images sent to it. The file gets its real name only once it is complete."""
 
@@ -2260,12 +2276,12 @@ class FrameWriter:
             pass  # FFmpeg has already gone, and its exit code tells the rest.
         failed = self._proc.wait() != 0
         if exc_type or failed:
-            try: os.remove(self._part)
+            try: _patiently(os.remove, self._part)
             except OSError: pass
             if not exc_type:
                 raise JobError(self._reason())
         else:
-            os.replace(self._part, self.path)
+            _patiently(os.replace, self._part, self.path)
 
 
 def _with_last_flag(items):
@@ -2283,7 +2299,7 @@ def _save_json(path, data):
     part = f'{path}.part'
     with open(part, 'w', encoding='utf-8') as f:
         json.dump(data, f)
-    os.replace(part, path)
+    _patiently(os.replace, part, path)
 
 
 def _file_stamp(path):
@@ -2573,7 +2589,7 @@ class ProcessingWorker(QThread):
                     inferred += 1
                 path = _mask_path(masks_dir, index)
                 mask.save(path + '.part', 'PNG', compress_level=1)
-                os.replace(path + '.part', path)
+                _patiently(os.replace, path + '.part', path)
 
                 self.progress.emit(5 + int(total / expected * 75)); self.frame_info.emit(total, expected)
                 made = total - done

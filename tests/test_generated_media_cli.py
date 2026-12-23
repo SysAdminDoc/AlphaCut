@@ -11,6 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 class FakeEngine:
+    device = 'CPU'
+
     def reset_temporal(self):
         pass
 

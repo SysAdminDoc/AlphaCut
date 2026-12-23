@@ -16,7 +16,10 @@ qt = pytest.importorskip('PyQt6.QtWidgets')
 
 @pytest.fixture(scope='module')
 def app():
-    return qt.QApplication.instance() or qt.QApplication(['AlphaCut tests'])
+    running = qt.QApplication.instance()
+    # A failed command line test keeps its windowless Qt app alive, and opening a window on that ends the whole run.
+    assert running is None or isinstance(running, qt.QApplication), 'an earlier test left a Qt app without windows'
+    return running or qt.QApplication(['AlphaCut tests'])
 
 
 @pytest.fixture

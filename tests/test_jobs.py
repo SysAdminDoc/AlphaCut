@@ -219,6 +219,31 @@ def test_odd_sized_video_exports(engine, tmp_path, fmt, size):
     assert min(raw) > 225, 'the added edge repeats the picture instead of a black line'
 
 
+def test_av1_uses_the_encoder_this_ffmpeg_has(monkeypatch):
+    for has, encoder in ((True, 'libsvtav1'), (False, 'libaom-av1')):
+        monkeypatch.setattr(AlphaCut, '_ffmpeg_has', lambda *a, has=has: has)
+        assert encoder in AlphaCut.video_codec_args('av1', 70)[0]
+
+
+def test_export_waits_for_a_virus_scanner_to_let_go(engine, clip, tmp_path, monkeypatch):
+    held = {}
+
+    def busy(action):
+        def attempt(path, *rest):
+            if '.part.' in str(path) and held.setdefault(action, 3):
+                held[action] -= 1
+                raise PermissionError(13, 'in use', str(path))
+            return action(path, *rest)
+        return attempt
+    monkeypatch.setattr(AlphaCut.os, 'remove', busy(os.remove))
+    monkeypatch.setattr(AlphaCut.os, 'replace', busy(os.replace))
+    Job(clip, tmp_path / 'out.mp4', 'mp4', cancel_at='Encoding mp4... 4/')
+    assert os.listdir(tmp_path) == ['app']
+    job = Job(clip, tmp_path / 'out.mp4', 'mp4')
+    assert job.finished == [str(tmp_path / 'out.mp4')] and sorted(os.listdir(tmp_path)) == ['app', 'out.mp4']
+    assert set(held.values()) == {0}
+
+
 @pytest.fixture
 def same_names(tmp_path):
     """Three pictures whose names differ only in the file type."""
@@ -538,7 +563,7 @@ def test_video_names_in_any_language_open(clip, tmp_path):
 @pytest.mark.parametrize('transfer,name', [('smpte2084', 'PQ'), ('arib-std-b67', 'HLG')])
 def test_hdr_video_becomes_standard_color(engine, tmp_path, transfer, name):
     ffmpeg = AlphaCut.find_ffmpeg()
-    if not ffmpeg or not AlphaCut._has_filter(ffmpeg, 'zscale'):
+    if not ffmpeg or not AlphaCut._ffmpeg_has(ffmpeg, 'zscale'):
         pytest.skip('this FFmpeg has no zscale filter')
     wanted = [(128, 128, 128), (200, 150, 120), (32, 64, 192), (255, 255, 255)]
     chart = tmp_path / 'chart.png'
@@ -565,6 +590,6 @@ def test_hdr_video_becomes_standard_color(engine, tmp_path, transfer, name):
 def test_hdr_video_without_the_filter_warns(engine, clip, tmp_path, monkeypatch):
     video = {**AlphaCut.get_video_info(str(clip)), 'hdr': 'PQ'}
     monkeypatch.setattr(AlphaCut, 'get_video_info', lambda path: dict(video))
-    monkeypatch.setattr(AlphaCut, '_has_filter', lambda *a: False)
+    monkeypatch.setattr(AlphaCut, '_ffmpeg_has', lambda *a: False)
     job = Job(clip, tmp_path / 'out')
     assert job.finished and job.said("WARNING: This is PQ HDR video")
