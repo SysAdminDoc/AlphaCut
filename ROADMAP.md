@@ -13,13 +13,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
 
 ### P0
 
-- [ ] P0 — Keep the audio track in every export
-  - Why: any video whose video stream comes first exports with no sound, and the audio checkbox is turned off for the user.
-  - Evidence: reproduced. `get_video_info` returns before it reads later audio streams. `-shortest` cut a 40-second video to 10.1 seconds, and copying Opus or FLAC into MOV fails.
-  - Touches: AlphaCut.py (`get_video_info`, `_encode`, `ChromaKeyWorker`, audio checkbox), tests/test_generated_media_cli.py
-  - Acceptance: WHEN a video with sound is exported with audio on, the system SHALL write an audio stream for ProRes, WebM, MP4, HEVC, green screen, foreground/alpha and chroma key. WHEN the audio is shorter than the video, it SHALL keep every video frame. WHEN Opus or FLAC goes to ProRes, it SHALL convert the audio.
-  - Complexity: M
-
 - [ ] P0 — Save soft edges with their true color
   - Why: hair and soft edges come out darker than the source, which shows as a dark fringe on any light background.
   - Evidence: reproduced. (200,150,100) under a 50% mask is saved as (100,75,50) with alpha 128. EZ-CorridorKey #179 shows how visible a dark edge is.

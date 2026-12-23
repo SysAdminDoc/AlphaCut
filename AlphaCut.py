@@ -463,6 +463,20 @@ def normalize_encoder_format(fmt):
         'hevc_qsv': 'hevc',
     }.get(fmt, fmt)
 
+_MOV_COPY_AUDIO = {'aac', 'mp3', 'alac', 'ac3', 'eac3'}
+
+def audio_codec_args(fmt, audio_codecs):
+    """Return FFmpeg audio options that the output container can hold."""
+    family = normalize_encoder_format(fmt)
+    if family == 'webm':
+        # libopus refuses side-channel surround layouts, so map them to standard ones.
+        return ['-af', 'aformat=channel_layouts=7.1|5.1|stereo|mono', '-c:a', 'libopus']
+    if family == 'prores':
+        if all(c in _MOV_COPY_AUDIO or c.startswith('pcm_') for c in audio_codecs):
+            return ['-c:a', 'copy']
+        return ['-c:a', 'pcm_s24le']
+    return ['-c:a', 'aac']
+
 def detect_hardware_encoders(ffmpeg=None):
     """Return available FFmpeg hardware encoder names."""
     global _HW_ENCODER_CACHE
@@ -1378,9 +1392,9 @@ def get_video_info(filepath):
             _log_warning(f"ffprobe failed for {os.path.basename(filepath)}: {(result.stderr or '')[-400:]}")
             return None
         data = json.loads(result.stdout)
-        has_audio = False
-        for stream in data.get('streams', []):
-            if stream.get('codec_type') == 'audio': has_audio = True
+        streams = data.get('streams', [])
+        audio_codecs = [s.get('codec_name', '') for s in streams if s.get('codec_type') == 'audio']
+        for stream in streams:
             if stream.get('codec_type') == 'video':
                 fps_str = stream.get('r_frame_rate', '30/1')
                 if '/' in fps_str:
@@ -1391,7 +1405,8 @@ def get_video_info(filepath):
                 return {'width': int(stream.get('width', 0)), 'height': int(stream.get('height', 0)),
                         'fps': round(fps, 3), 'duration': dur,
                         'total_frames': int(fps * dur) if dur > 0 else 0,
-                        'codec': stream.get('codec_name', 'unknown'), 'has_audio': has_audio}
+                        'codec': stream.get('codec_name', 'unknown'),
+                        'has_audio': bool(audio_codecs), 'audio_codecs': audio_codecs}
         _log_warning(f"ffprobe found no video stream in {os.path.basename(filepath)}")
     except Exception as e:
         _log_warning(f"Video metadata read failed for {os.path.basename(filepath)}: {e}")
@@ -2089,11 +2104,13 @@ class ProcessingWorker(QThread):
                 if self.keep_audio and info.get('has_audio'):
                     fg_with_audio = base + '_fg_audio.mp4'
                     cmd_audio = [ffmpeg, '-y', '-v', 'warning', '-i', fg_out, '-i', self.input_path,
-                                 '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', '-shortest', fg_with_audio]
+                                 '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac',
+                                 '-t', f"{n / fps:.6f}", fg_with_audio]
                     proc = subprocess.run(cmd_audio, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
                     if proc.returncode == 0:
                         os.replace(fg_with_audio, fg_out)
                     else:
+                        self.log.emit(f"WARNING: audio could not be added: {proc.stderr[-400:].decode(errors='replace')}")
                         try: os.remove(fg_with_audio)
                         except Exception: pass
                 self.progress.emit(100)
@@ -2213,6 +2230,7 @@ class ProcessingWorker(QThread):
         first = sorted(glob.glob(os.path.join(frames_dir, 'frame_*.tiff')))[0]
         fi = Image.open(first); fw, fh = fi.size; fi.close()
         out_file = os.path.splitext(self.output_path)[0] + format_extension(fmt)
+        video_map = '0:v'
 
         # Quality mapping per format:
         # q=0 (smallest) → highest CRF / lowest bitrate
@@ -2252,8 +2270,9 @@ class ProcessingWorker(QThread):
             # CRF: q=0→30, q=50→23, q=100→14
             crf = int(30 - (q / 100) * 16)
             cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat, '-filter_complex',
-                   f"color=c=#00ff00:s={fw}x{fh}:r={fps}[bg];[bg][0:v]overlay=shortest=1",
+                   f"color=c=#00ff00:s={fw}x{fh}:r={fps}[bg];[bg][0:v]overlay=shortest=1[v]",
                    '-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf), '-pix_fmt', 'yuv420p']
+            video_map = '[v]'
             self.log.emit(f"Greenscreen quality: CRF={crf}")
         elif fmt == 'hevc':
             # CRF: q=0→34, q=50→24, q=100→16 (H.265, no alpha)
@@ -2285,9 +2304,14 @@ class ProcessingWorker(QThread):
                    '-c:v', 'prores_ks', '-profile:v', '0', '-pix_fmt', 'yuv422p10le']
         else: self.error.emit(f"Unknown format: {fmt}"); return None
 
-        if self.keep_audio and info.get('has_audio') and fmt not in ('png_seq', 'matte', 'webp_anim', 'gif_anim'):
-            cmd += ['-i', self.input_path, '-map', '0:v', '-map', '1:a',
-                    '-c:a', 'libopus' if fmt == 'webm' else ('aac' if normalize_encoder_format(fmt) in ('greenscreen', 'mp4', 'hevc', 'av1') else 'copy'), '-shortest']
+        cmd += ['-map', video_map]
+        if self.keep_audio and info.get('has_audio') and fmt != 'matte':
+            # Inputs must come before the output options, or FFmpeg applies those options to them.
+            after_frames = cmd.index(pat) + 1
+            cmd[after_frames:after_frames] = ['-i', self.input_path]
+            cmd += ['-map', '1:a', *audio_codec_args(fmt, info['audio_codecs'])]
+            if total_frames > 0:
+                cmd += ['-t', f"{total_frames / fps:.6f}"]
         # Add -progress pipe:1 for real-time encode progress
         cmd += ['-progress', 'pipe:1', out_file]
         self.log.emit(f"Encoding: {fmt}...")
@@ -2577,10 +2601,10 @@ class ChromaKeyWorker(QThread):
                    '-progress', 'pipe:1', '-nostats',
                    out]
 
-        # Append audio stream if appropriate
-        if (self.keep_audio and info.get('has_audio')
-                and fmt not in ('png_seq', 'matte')):
-            cmd.insert(-1, '-c:a'); cmd.insert(-1, 'aac')
+        if self.keep_audio and info.get('has_audio') and fmt not in ('png_seq', 'matte'):
+            cmd[-1:-1] = ['-map', '0:v:0', '-map', '0:a', *audio_codec_args(fmt, info['audio_codecs'])]
+        else:
+            cmd.insert(-1, '-an')
 
         try:
             self._proc = subprocess.Popen(
