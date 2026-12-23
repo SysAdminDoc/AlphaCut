@@ -1,0 +1,137 @@
+name: Signed release build
+
+# The one build workflow in this repo, started by hand at release time and never on push.
+# SignPath Foundation signs only files built on GitHub-hosted runners, so the signed Windows files come
+# from here. Until the SIGNPATH_* repository variables and the SIGNPATH_API_TOKEN secret exist, a run
+# builds the same files unsigned. Nothing is published: download the artifact and attach it to the release.
+# SIGNPATH_SIGNING_POLICY_SLUG is test-signing until SignPath issues the certificate, then release-signing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: Send the files to SignPath (the program, then the installer, each approved by hand there)
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: signed-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # GitHub-hosted only. SignPath rejects open source builds from self-hosted runners.
+    runs-on: windows-2025
+    timeout-minutes: 350
+    env:
+      SIGN: ${{ inputs.sign && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+      POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Install the pinned build environment
+        run: |
+          python -m venv .venv
+          .venv\Scripts\python -m pip install --quiet --only-binary :all: -r requirements-build.lock
+          if ($LASTEXITCODE) { throw 'The build environment could not be installed.' }
+          choco install ffmpeg -y --no-progress | Select-Object -Last 3
+
+      - name: Test and build the program
+        id: program
+        run: |
+          ./packaging/windows/build-release.ps1 -SkipInstaller
+          $version = (Get-Item dist/AlphaCut-windows.exe).VersionInfo.ProductVersion.Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload the unsigned program
+        id: unsigned-program
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-program
+          path: dist/AlphaCut-windows.exe
+          if-no-files-found: error
+
+      - name: Sign the program (waits for approval)
+        if: env.SIGN == 'true'
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned-program.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(steps.program.outputs.version) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Build the installer around it
+        run: |
+          if ($env:SIGN -eq 'true') { Copy-Item signed/AlphaCut-windows.exe dist/AlphaCut-windows.exe -Force }
+          ./packaging/windows/build-release.ps1 -SkipBuild
+
+      - name: Upload the unsigned installer
+        id: unsigned-installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-installer
+          path: dist/installer/AlphaCut-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Sign the installer (waits for approval)
+        if: env.SIGN == 'true'
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned-installer.outputs.artifact-id }}
+          parameters: |
+            version: ${{ toJSON(steps.program.outputs.version) }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 7200
+          output-artifact-directory: signed
+
+      - name: Collect, check signatures and write checksums
+        run: |
+          New-Item -ItemType Directory release-files | Out-Null
+          $source = if ($env:SIGN -eq 'true') { 'signed' } else { 'dist' }
+          Get-ChildItem $source -Recurse -Filter 'AlphaCut-*.exe' | Copy-Item -Destination release-files
+          $files = @(Get-ChildItem release-files -File)
+          if ($files.Count -ne 2) { throw "Expected the program and the installer, found $($files.Count) files." }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($env:SIGN -eq 'true') {
+              # The test certificate signs itself, so Windows never calls it valid. It still has to be there.
+              if ($env:POLICY -eq 'test-signing') { $ok = [bool]$signature.SignerCertificate }
+              else { $ok = $signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match 'SignPath Foundation' }
+              if (-not $ok) { throw "$($file.Name): $($signature.Status)" }
+            }
+            Write-Host "$($file.Name): $($signature.Status) $($signature.SignerCertificate.Subject)"
+          }
+          $files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } |
+            Set-Content release-files/SHA256SUMS.txt
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.SIGN != 'true' && 'release-files-unsigned' || env.POLICY == 'test-signing' && 'release-files-test-signed' || 'release-files-signed' }}
+          path: release-files
+          if-no-files-found: error

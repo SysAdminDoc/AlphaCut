@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for .github/workflows/release-signed.yml.
+  This copy is the source of truth. Paste it into the SignPath project whenever it changes.
+  SignPath can't sign inside an Inno Setup installer, so a release sends two requests: the program
+  first, then the installer built around the signed program. This one configuration covers both.
+  SignPath Foundation requires every signed file to carry the project's product name and version.
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file-set product-name="AlphaCut" product-version="${version}">
+      <include path="AlphaCut-windows.exe" min-matches="0" max-matches="1" />
+      <include path="AlphaCut-Setup-${version}.exe" min-matches="0" max-matches="1" />
+      <for-each>
+        <authenticode-sign />
+      </for-each>
+    </pe-file-set>
+  </zip-file>
+</artifact-configuration>

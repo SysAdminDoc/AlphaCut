@@ -22,6 +22,9 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
+VersionInfoProductName={#MyAppName}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\AlphaCut
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
@@ -44,6 +47,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+Name: "updatecheck"; Description: "Ask GitHub for a new version each time AlphaCut starts (nothing about you or your files is sent)"; GroupDescription: "Network access:"
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "AlphaCut.exe"; Flags: ignoreversion
@@ -60,3 +64,32 @@ Name: "{autodesktop}\AlphaCut"; Filename: "{app}\AlphaCut.exe"; Tasks: desktopic
 
 [Run]
 Filename: "{app}\AlphaCut.exe"; Description: "Launch AlphaCut"; Flags: nowait postinstall skipifsilent
+
+[Code]
+{ Leaving the network task unticked turns the startup check off in the app's own settings file.
+  Ticking it changes nothing, so a choice made in the app survives an upgrade. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Folder, Path: String;
+  Text: AnsiString;
+  Settings: String;
+begin
+  if (CurStep <> ssPostInstall) or WizardIsTaskSelected('updatecheck') then
+    Exit;
+  Folder := ExpandConstant('{%USERPROFILE}\.alphacut');
+  Path := Folder + '\settings.json';
+  Settings := '{}';
+  if LoadStringFromFile(Path, Text) and (Pos('{', String(Text)) > 0) then
+    Settings := String(Text);
+  if Pos('"check_updates": true', Settings) > 0 then
+    StringChangeEx(Settings, '"check_updates": true', '"check_updates": false', True)
+  else if Pos('"check_updates"', Settings) = 0 then
+  begin
+    if Trim(Settings) = '{}' then
+      Settings := '{"check_updates": false}'
+    else
+      Insert('"check_updates": false, ', Settings, Pos('{', Settings) + 1);
+  end;
+  ForceDirectories(Folder);
+  SaveStringToFile(Path, AnsiString(Settings), False);
+end;

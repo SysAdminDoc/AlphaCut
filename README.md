@@ -81,9 +81,18 @@ The [complete CLI reference](docs/GUIDE.md#cli-reference) covers batch jobs, wat
 
 ## Privacy and practical limits
 
-Your images and video are processed locally. AlphaCut checks GitHub for updates at startup and downloads uncached models from their configured sources. Settings, recent paths, logs and cached models are stored in `~/.alphacut`.
+Your images and video are processed locally. AlphaCut checks GitHub for updates at startup, and you can turn that off under **Help > Check for Updates at Startup**. It downloads a model the first time you use it. Settings, recent paths, logs and cached models are stored in `~/.alphacut`.
 
 Results depend on the subject, lighting and model. Fine hair, motion blur and low-contrast edges can need manual corrections. The video pipeline uses per-frame segmentation, not a dedicated temporal matting model. There's no blanket speed or quality guarantee.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). AlphaCut hasn't been accepted into that program yet, so its Windows downloads are unsigned for now.
+
+- Committers and reviewers: [SysAdminDoc](https://github.com/SysAdminDoc)
+- Approvers: [SysAdminDoc](https://github.com/SysAdminDoc)
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. There are two such requests. The update check asks GitHub for the latest release number when the app starts, and you can turn it off in the installer or under **Help**. A model you pick for the first time is downloaded from GitHub. Neither request includes your files, settings or anything that identifies you beyond the connection itself.
 
 ## Development
 
