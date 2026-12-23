@@ -41,7 +41,7 @@ Use a separate virtual environment for each runtime profile. Don't install CPU, 
 | Windows DirectML | `requirements-directml.txt` | `requirements-cli-directml.txt` |
 | macOS CoreML | `requirements-coreml.txt` | `requirements-cli-coreml.txt` |
 
-Install the chosen file with `.venv\Scripts\python -m pip install -r <file>`, then run `.venv\Scripts\python AlphaCut.py --runtime-info`. Use `.venv/bin/python` on Linux/macOS. CUDA requires compatible CUDA 12 and cuDNN 9 libraries. An installed runtime wheel doesn't prove a GPU provider is usable. This release was exercised with CPU inference on Windows, not those accelerator profiles.
+Install the chosen file with `.venv\Scripts\python -m pip install -r <file>`, then run `.venv\Scripts\python AlphaCut.py --runtime-info`. Use `.venv/bin/python` on Linux/macOS. The CUDA profile brings the NVIDIA libraries it needs, about 2 GB, so all you install yourself is a current NVIDIA driver. The job log and the status line name what's in use. If the graphics card can't start or runs out of memory, AlphaCut says why and carries on with the processor. On a Mac, the pinned ONNX Runtime needs macOS 14 or newer and Apple silicon.
 
 ## CLI examples
 
@@ -86,9 +86,8 @@ JSON mode writes line-delimited events. Successful inputs emit `done`; a success
 | `-i`, `--input` | None | Input video/image file(s) |
 | `-o`, `--output` | Auto-named | Output path |
 | `-m`, `--model` | `u2net_human_seg` | Exact model name, or a unique partial match |
-| `-f`, `--format` | `mp4` | mp4, hevc, av1, prores, webm, webp_anim, gif_anim, png_seq, greenscreen, matte, fg_alpha, mp4_nvenc, hevc_nvenc, mp4_qsv, hevc_qsv |
+| `-f`, `--format` | `mp4` | mp4, hevc, av1, prores, webm, webp_anim, gif_anim, png_seq, greenscreen, matte, fg_alpha, mp4_nvenc, hevc_nvenc, av1_nvenc, mp4_qsv, hevc_qsv |
 | `--gpu-device` | -1 (auto) | GPU device index for inference |
-| `--fp16` | None | Use half-precision inference on GPU |
 | `--allow-large-animation` | None | Override animated WebP/GIF RAM safety refusal |
 | `--max-res` | 0 (original) | Max resolution |
 | `--edge` | 0 | Edge softness (0-100) |
@@ -129,12 +128,16 @@ U2Net references: [upstream project](https://github.com/xuebinqin/U-2-Net) and t
 
 - **Soft or missing edges:** inspect the mask, try another model and use the paint tools. Fine hair, motion blur and low-contrast backgrounds can need manual work.
 - Video exports require FFmpeg. Graphics card encoders (NVIDIA H.264, H.265 and AV1, Intel H.264 and H.265) appear only after a one-frame trial works on your PC. If one fails during a job, AlphaCut finishes with the matching software encoder and says so in the log.
-- The CPU Windows build doesn't include CUDA inference.
+- **FFmpeg notice:** AlphaCut checks your FFmpeg's version against the fixes on [FFmpeg's security page](https://ffmpeg.org/security.html). An older release gets one notice you can dismiss, and `--runtime-info` lists it too. Development builds and packages from a Linux distribution aren't judged, because their version number doesn't show what has been fixed.
+- **HDR video:** PQ and HLG footage, which is what most phones record as HDR, is converted to standard color (BT.709) before anything else happens. The log says so. Very bright highlights come out a little darker than white. This needs an FFmpeg with the `zscale` filter. Without it you get a warning, and the colors will look washed out.
+- The 1.6.14 Windows download runs the models on the processor. Later downloads use the graphics card through DirectML, whoever made it, as long as Windows 11 is up to date (its own DirectML has to be 1.15 or newer). On an older Windows the log says so and the processor does the work. CUDA needs a source install.
 - Animated GIF/WebP export keeps frames in memory. The app rejects unsafe estimates by default. Prefer video or PNG sequences for long clips. `ALPHACUT_ANIMATION_MEMORY_LIMIT_MB` sets the budget; `--allow-large-animation` deliberately overrides the refusal and can exhaust RAM.
 - **Interrupted jobs:** start the same video again to continue. AlphaCut keeps the finished masks in `~/.alphacut`, and it starts over if the source file, model or a mask setting changed. A new background, format or quality reuses the masks. If encoding fails, the next run goes straight back to encoding.
-- **Temporary space:** only masks are stored while a video is processed, usually a small fraction of the source size. The export needs room next to the output file.
+- Two jobs can work on the same video at once. The second one keeps its masks apart, and it can't be resumed.
+- **Disk space:** the masks for one minute of 1080p film at 24 frames a second took about 370 MB. They're deleted when the export is done. If the drive can't hold the masks and the export, the job stops before it starts and tells you how much it needs and how much is free.
+- **The app closed by itself:** the details are in `~/.alphacut/crash.log`. Commands, watched folders and `--pipe` never open a message box. They print the error and exit with a nonzero code.
 
-Settings, presets, model downloads and logs live under `~/.alphacut`. Media processing is local. Startup update checks contact GitHub, and uncached models require network access. Startup never installs or uninstalls Python packages.
+Settings, presets, model downloads and logs live under `~/.alphacut`. Media processing is local. The only automatic network request is the update check at startup, which asks GitHub for the latest release. Turn it off with **Help > Check for Updates at Startup**. Models you haven't used yet are downloaded when you pick them. Startup never installs or uninstalls Python packages.
 
 ## Docker
 
@@ -160,5 +163,7 @@ docker run --rm --gpus all -v /path/to/media:/data alphacut:gpu -i /data/video.m
 The maintained spec includes the model registry, locale template and app icon. The installer is per-user. Build and inspect the distributables locally before uploading a release.
 
 Set `ALPHACUT_SIGN=1` to request signing using a suitable configured certificate. You can also set `ALPHACUT_SIGN_CERT_SHA1`, or a certificate path/password via `ALPHACUT_SIGN_CERT_PATH` and `ALPHACUT_SIGN_CERT_PASSWORD`. `ALPHACUT_SIGNTOOL` can locate the signing tool. A requested but unavailable signing configuration fails the build.
+
+`.github/workflows/release-signed.yml` builds the same files on a GitHub runner so SignPath can sign them. It only starts by hand and publishes nothing. The [code signing policy](../README.md#code-signing-policy) says who approves a release.
 
 The public Windows package combines AlphaCut's MIT source with PyQt6 and other components under their own terms. See [distribution notices](distribution/NOTICE.txt) and the corresponding-source downloads linked from the release. Source profiles for other platforms are not installation guarantees.

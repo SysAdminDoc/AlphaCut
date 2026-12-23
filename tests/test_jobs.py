@@ -475,3 +475,96 @@ def test_keyed_formats_without_alpha_get_the_background(engine, screen_clip, tmp
     px = np.frombuffer(raw, np.uint8).reshape(96, 96, 3).astype(int)
     assert np.abs(px[4, 4] - corner).max() <= 4
     assert np.abs(px[48, 48] - (200, 150, 125)).max() <= 6
+
+
+def _free_space(monkeypatch, mb):
+    monkeypatch.setattr(AlphaCut.shutil, 'disk_usage', lambda path: type('Usage', (), {'free': mb * 1024 * 1024})())
+
+
+def test_job_that_cannot_fit_stops_before_any_work(engine, clip, tmp_path, monkeypatch):
+    video = {**AlphaCut.get_video_info(str(clip)), 'width': 1920, 'height': 1080, 'total_frames': 144000}
+    monkeypatch.setattr(AlphaCut, 'get_video_info', lambda path: dict(video))
+    _free_space(monkeypatch, 5 * 1024)
+    job = Job(clip, tmp_path / 'out.mov', 'prores')
+
+    masks = 144000 * 1920 * 1080 * AlphaCut.MASK_BYTES_PER_PIXEL / 1024 ** 3
+    needed = masks + AlphaCut.estimate_output_size(video, 'prores') / 1024
+    assert needed > 400
+    assert len(job.errors) == 1
+    assert f'{needed:.1f} GB' in job.errors[0] and '5.0 GB' in job.errors[0]
+    assert engine.calls == 0 and not job.finished and not (tmp_path / 'out.mov').exists()
+
+
+def test_disk_check_counts_only_what_is_left_to_write(engine, clip, tmp_path, monkeypatch):
+    Job(clip, tmp_path / 'first', cancel_at='Encoding')
+    asked = []
+    monkeypatch.setattr(AlphaCut, 'check_disk_space', asked.append)
+    job = Job(clip, tmp_path / 'second')
+    (_, masks), (folder, output) = asked[0]
+    assert job.finished and masks == 0 and output > 0 and folder == str(tmp_path)
+
+
+def test_disk_check_adds_up_everything_on_one_drive(tmp_path, monkeypatch):
+    _free_space(monkeypatch, 100)
+    AlphaCut.check_disk_space([(tmp_path, 60), (tmp_path / 'not' / 'made' / 'yet', 39)])
+    with pytest.raises(AlphaCut.JobError, match='101 MB.*100 MB'):
+        AlphaCut.check_disk_space([(tmp_path, 60), (tmp_path / 'not' / 'made' / 'yet', 41)])
+
+
+def test_second_job_on_the_same_video_leaves_the_first_ones_masks_alone(engine, clip, tmp_path):
+    Job(clip, tmp_path / 'first', cancel_at='Encoding')
+    saved = _work_folder()
+    name, = saved
+    lock = AlphaCut._lock_folder(os.path.join(AlphaCut.APP_DIR, name))
+    assert lock
+    try:
+        second = Job(clip, tmp_path / 'second', edge_softness=20)
+        assert second.finished and second.said('Another job is working on this video')
+        assert len(_frames(tmp_path / 'second')) == 10
+        assert sorted(os.listdir(os.path.join(AlphaCut.APP_DIR, name))) == saved[name]
+    finally:
+        AlphaCut._unlock_folder(lock)
+    assert Job(clip, tmp_path / 'third').said('already finished')
+    assert os.listdir(AlphaCut.APP_DIR) == []
+
+
+def test_video_names_in_any_language_open(clip, tmp_path):
+    # These letters hold a byte that Windows' own code page has no character for.
+    video = tmp_path / 'がんばれ.mkv'
+    video.write_bytes(clip.read_bytes())
+    assert AlphaCut.get_video_info(str(video)) == AlphaCut.get_video_info(str(clip))
+
+
+@pytest.mark.parametrize('transfer,name', [('smpte2084', 'PQ'), ('arib-std-b67', 'HLG')])
+def test_hdr_video_becomes_standard_color(engine, tmp_path, transfer, name):
+    ffmpeg = AlphaCut.find_ffmpeg()
+    if not ffmpeg or not AlphaCut._has_filter(ffmpeg, 'zscale'):
+        pytest.skip('this FFmpeg has no zscale filter')
+    wanted = [(128, 128, 128), (200, 150, 120), (32, 64, 192), (255, 255, 255)]
+    chart = tmp_path / 'chart.png'
+    pixels = Image.new('RGB', (64, 16))
+    for i, color in enumerate(wanted):
+        pixels.paste(color, (i * 16, 0, i * 16 + 16, 16))
+    pixels.save(chart)
+    source = tmp_path / 'hdr.mkv'
+    subprocess.run([ffmpeg, '-v', 'error', '-loop', '1', '-framerate', '5', '-i', str(chart), '-frames:v', '2', '-vf',
+                    'format=gbrp,setparams=colorspace=gbr:color_primaries=bt709:color_trc=bt709:range=pc,'
+                    'zscale=t=linear:npl=203,format=gbrpf32le,'
+                    f'zscale=p=bt2020:t={transfer}:m=bt2020nc:r=tv:npl=203,format=yuv420p10le',
+                    '-c:v', 'ffv1', '-color_primaries', 'bt2020', '-color_trc', transfer, '-colorspace', 'bt2020nc',
+                    str(source)], check=True, capture_output=True)
+    job = Job(source, tmp_path / 'out')
+    assert job.finished and job.said(f'{name} HDR video')
+    with Image.open(tmp_path / 'out' / sorted(os.listdir(tmp_path / 'out'))[0]) as frame:
+        got = [frame.getpixel((i * 16 + 8, 8))[:3] for i in range(4)]
+    # White comes out a little darker on purpose, which leaves room for highlights.
+    for color, want, slack in zip(got, wanted, (2, 12, 8, 45)):
+        assert max(abs(a - b) for a, b in zip(color, want)) <= slack, (color, want)
+
+
+def test_hdr_video_without_the_filter_warns(engine, clip, tmp_path, monkeypatch):
+    video = {**AlphaCut.get_video_info(str(clip)), 'hdr': 'PQ'}
+    monkeypatch.setattr(AlphaCut, 'get_video_info', lambda path: dict(video))
+    monkeypatch.setattr(AlphaCut, '_has_filter', lambda *a: False)
+    job = Job(clip, tmp_path / 'out')
+    assert job.finished and job.said("WARNING: This is PQ HDR video")

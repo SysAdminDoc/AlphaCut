@@ -20,13 +20,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Acceptance: WHEN the CUDA profile is installed fresh on a supported NVIDIA PC, `--runtime-info` and a real job SHALL both report CUDA. WHEN a requested provider can't start, the system SHALL name the reason. JSON and pipe output SHALL stay clean.
   - Complexity: M
 
-- [ ] P1 — Give a true disk-space figure before a job starts
-  - Why: a long job fills the drive partway through.
-  - Evidence: reproduced. It asks for 7 GB where about 240 GB is needed (computed). The streaming item in P2 removes most of the need.
-  - Touches: AlphaCut.py (both disk checks), new test
-  - Acceptance: WHEN free space is below the frames plus output estimate, the system SHALL stop before extraction and show both numbers.
-  - Complexity: S
-
 - [ ] P1 — Build the Docker images on Python 3.12 or newer (extends "Exercise Docker and non-Windows source installation")
   - Why: the pinned NumPy can't install on the Python the images use.
   - Evidence: NumPy 2.5.3 metadata requires Python 3.12 or newer. The images use 3.11 and 3.10. The build itself wasn't run.
@@ -56,13 +49,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Touches: AlphaCut.py (`predict_mask`), models.json, new test
   - Acceptance: WHEN a model's strongest response is below a per-model floor, the system SHALL write an empty mask. Frames with a clear subject SHALL be unchanged.
   - Complexity: S
-
-- [ ] P2 — Convert or flag HDR video
-  - Why: HDR phone footage exports with wrong colors and no warning.
-  - Evidence: reproduced. BT.2020 and PQ tags are dropped.
-  - Touches: AlphaCut.py (`get_video_info`, extraction), docs/GUIDE.md, new test
-  - Acceptance: WHEN the source is PQ or HLG, the system SHALL convert it to BT.709 and say so in the log.
-  - Complexity: M
 
 - [ ] P2 — List unstable frames and publish measured limits (extends "Test long-video mask stability on real footage")
   - Why: the jitter-risk label is a guess from one frame.

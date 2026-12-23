@@ -633,8 +633,37 @@ def encode_color_filter(pix_fmt, size):
             'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709')
 
 
+@functools.lru_cache(maxsize=None)
+def _has_filter(ffmpeg, name):
+    """Return whether this FFmpeg was built with a filter."""
+    try:
+        listing = subprocess.run([ffmpeg, '-hide_banner', '-filters'], stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=20, creationflags=_SUBPROCESS_FLAGS).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(line.split()[1:2] == [name] for line in listing.splitlines())
+
+
+def hdr_note(info):
+    """Return what happens to an HDR video's colors, for the log, or '' for ordinary video."""
+    if not info.get('hdr'):
+        return ''
+    if _has_filter(find_ffmpeg(), 'zscale'):
+        return f"{info['hdr']} HDR video: converting to standard color (BT.709)"
+    return (f"WARNING: This is {info['hdr']} HDR video and this FFmpeg can't convert it, so colors will look washed out. "
+            "Install an FFmpeg build that includes the zscale filter.")
+
+
 def source_color_filter(info):
-    """Label untagged video the way players read it: BT.709 for HD, BT.601 below that."""
+    """Return the filter that makes a source's colors standard, or '' when they already are.
+
+    Untagged video is read the way players read it: BT.709 for HD, BT.601 below that."""
+    if info.get('hdr') and _has_filter(find_ffmpeg(), 'zscale'):
+        # 203 nits is reference white in HDR video. Mobius leaves the middle tones as they were and squeezes
+        # the highlights.
+        return (f"setparams=color_primaries={info['primaries'] or 'bt2020'}:colorspace={info['color_space'] or 'bt2020nc'},"
+                'zscale=transfer=linear:npl=203,format=gbrpf32le,zscale=primaries=bt709,'
+                'tonemap=mobius:desat=0,zscale=transfer=bt709:matrix=gbr:range=full,format=gbrp')
     if info.get('color_space') or not info.get('is_yuv'):
         return ''
     hd = info['width'] >= 1280 or info['height'] > 576
@@ -694,7 +723,7 @@ def detect_hardware_encoders(ffmpeg=None):
         return set()
     try:
         result = subprocess.run([ffmpeg, '-hide_banner', '-encoders'],
-                                capture_output=True, text=True, timeout=10,
+                                capture_output=True, encoding='utf-8', errors='replace', timeout=10,
                                 creationflags=_SUBPROCESS_FLAGS)
     except Exception as e:
         _log_warning(f"Hardware encoder detection failed: {e}")
@@ -1748,7 +1777,7 @@ def get_video_info(filepath):
         return None
     try:
         cmd = [ffprobe, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filepath]
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=_SUBPROCESS_FLAGS)
+        result = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=30, creationflags=_SUBPROCESS_FLAGS)
         if result.returncode != 0:
             _log_warning(f"ffprobe failed for {os.path.basename(filepath)}: {(result.stderr or '')[-400:]}")
             return None
@@ -1768,18 +1797,45 @@ def get_video_info(filepath):
                         'codec': stream.get('codec_name', 'unknown'),
                         'has_audio': bool(audio_codecs), 'audio_codecs': audio_codecs,
                         'color_space': '' if stream.get('color_space', 'unknown') == 'unknown' else stream['color_space'],
+                        'primaries': '' if stream.get('color_primaries', 'unknown') == 'unknown' else stream['color_primaries'],
+                        'hdr': {'smpte2084': 'PQ', 'arib-std-b67': 'HLG'}.get(stream.get('color_transfer'), ''),
                         'is_yuv': stream.get('pix_fmt', '').startswith(('yuv', 'nv', 'p0', 'p2', 'uyvy', 'yuyv'))}
         _log_warning(f"ffprobe found no video stream in {os.path.basename(filepath)}")
     except Exception as e:
         _log_warning(f"Video metadata read failed for {os.path.basename(filepath)}: {e}")
     return None
 
-def estimate_output_size(info, fmt):
+def estimate_output_size(info, fmt, quality=70):
+    """Return a rough output size in MB, on the high side of what film footage gives."""
     if not info: return 0
     fmt = normalize_encoder_format(fmt)
-    px = info['width'] * info['height']; frames = info['total_frames']
-    bpf = {'prores': px*2.5, 'webm': px*0.15, 'png_seq': px*1.5, 'greenscreen': px*0.1, 'matte': px*0.3, 'mp4': px*0.08, 'hevc': px*0.06, 'av1': px*0.06, 'webp_anim': px*0.12, 'gif_anim': px*0.06}
-    return bpf.get(fmt, px*0.5) * frames / (1024 * 1024)
+    # Bytes per pixel and frame at quality 70. Two film shots measured prores 1.5, png 1.6, webm 0.02 to 0.04,
+    # mp4 0.007, hevc 0.005, greenscreen 0.008 and matte 0.017. Noisy camera footage takes more.
+    size = {'prores': 1.7, 'png_seq': 1.7, 'fg_alpha': 0.05, 'webm': 0.06, 'mp4': 0.02, 'hevc': 0.015, 'av1': 0.012,
+            'greenscreen': 0.025, 'matte': 0.03, 'webp_anim': 0.12, 'gif_anim': 0.3}.get(fmt, 0.5)
+    if fmt == 'prores':
+        size = min(size, (800 + (quality / 100) ** 1.5 * 7200) / 2048)  # its budget is bits per 256 pixels
+    elif size < 0.1:
+        size *= 2 ** ((quality - 70) / 32)
+    return size * info['width'] * info['height'] * info['total_frames'] / (1024 * 1024)
+
+def _size_text(mb):
+    return f"{mb / 1024:.1f} GB" if mb >= 1024 else f"{max(mb, 1):.0f} MB"
+
+def check_disk_space(needs):
+    """Raise JobError when a drive can't hold what a job will write. *needs* lists (folder, MB)."""
+    drives = {}
+    for folder, mb in needs:
+        folder = os.path.abspath(folder)
+        while not os.path.isdir(folder) and os.path.dirname(folder) != folder:
+            folder = os.path.dirname(folder)
+        if os.path.isdir(folder):
+            drives.setdefault(os.stat(folder).st_dev, [folder, 0])[1] += mb
+    for folder, mb in drives.values():
+        free = shutil.disk_usage(folder).free / (1024 * 1024)
+        if free < mb:
+            raise JobError(f"Not enough disk space in {folder}. This job needs about {_size_text(mb)} and "
+                           f"{_size_text(free)} is free.")
 
 
 def animated_export_memory_limit_mb():
@@ -2135,6 +2191,32 @@ def _file_stamp(path):
 def _mask_path(folder, index):
     return os.path.join(folder, f'mask_{index + 1:06d}.png')
 
+MASK_BYTES_PER_PIXEL = 0.15  # soft-edged masks from film footage measured 0.12
+
+def _lock_folder(folder):
+    """Hold *folder* for this job. Returns None while another job, here or in another window, has it."""
+    os.makedirs(os.path.dirname(folder), exist_ok=True)
+    lock = open(folder + '.lock', 'a')
+    try:
+        if sys.platform == 'win32':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock
+    except OSError:
+        lock.close()
+        return None
+
+def _unlock_folder(lock):
+    lock.close()  # closing gives the lock up
+    try:
+        os.remove(lock.name)
+    except OSError:
+        pass
+
 
 def _frame_durations(count, fps, step_ms):
     """Return per-frame times in ms that add up to the real length. Formats round each one to *step_ms*."""
@@ -2205,6 +2287,8 @@ class ProcessingWorker(QThread):
             self.log.emit(f"Preview duration: {limit:.1f}s")
         fps = info['fps']; w, h = info['width'], info['height']
         self.log.emit(f"{w}x{h} @ {fps}fps | ~{info['total_frames']} frames | {info['duration']:.1f}s")
+        if hdr_note(info):
+            self.log.emit(hdr_note(info))
         if info.get('has_audio'):
             self.log.emit(f"Audio: {'passthrough' if self.keep_audio else 'stripped'}")
         sw, sh = scaled_size(w, h, self.max_res)
@@ -2222,8 +2306,12 @@ class ProcessingWorker(QThread):
 
         # Masks live in a folder named after the input, so an interrupted job can carry on.
         # A preview gets its own folder and leaves that one alone.
-        preview_dir = tempfile.mkdtemp(prefix='alphacut_') if self.limit_seconds else None
-        masks_dir = preview_dir or os.path.join(APP_DIR, f"wip_{_stable_resume_id(self.input_path)}")
+        masks_dir = os.path.join(APP_DIR, f"wip_{_stable_resume_id(self.input_path)}")
+        lock = None if self.limit_seconds else _lock_folder(masks_dir)
+        if not lock and not self.limit_seconds:
+            self.log.emit("Another job is working on this video, so this one keeps its masks separate and can't be resumed.")
+        private_dir = None if lock else tempfile.mkdtemp(prefix='alphacut_')
+        masks_dir = private_dir or masks_dir
         self._encode_error = None
         try:
             self._load_background((sw, sh))
@@ -2248,11 +2336,12 @@ class ProcessingWorker(QThread):
         except JobCancelled:
             self.log.emit("Cancelled")
         except (JobError, OSError) as e:
-            if os.path.isfile(_mask_path(masks_dir, 0)) and not preview_dir:
+            if os.path.isfile(_mask_path(masks_dir, 0)) and not private_dir:
                 self.log.emit("Finished masks are kept. Start the same job again to continue from there.")
             self.error.emit(str(e))
         finally:
-            if preview_dir: shutil.rmtree(preview_dir, ignore_errors=True)
+            if private_dir: shutil.rmtree(private_dir, ignore_errors=True)
+            if lock: _unlock_folder(lock)
 
     def _load_background(self, size):
         picture = open_background(self.bg_image_path)
@@ -2314,13 +2403,20 @@ class ProcessingWorker(QThread):
         """Save one mask per frame and return the number of frames."""
         settings = self._mask_settings()
         done, total = self._saved_masks(masks_dir, settings)
+        if not done:
+            shutil.rmtree(masks_dir, ignore_errors=True)
+        width, height = scaled_size(info['width'], info['height'], self.max_res)
+        left = 0 if total else max(0, info['total_frames'] - done)
+        check_disk_space([
+            (masks_dir, left * width * height * MASK_BYTES_PER_PIXEL / (1024 * 1024)),
+            (os.path.dirname(os.path.abspath(self.output_path)),
+             estimate_output_size({**info, 'width': width, 'height': height}, self.output_format, self.quality)),
+        ])
         if total:
             self.log.emit(f"All {total} masks are already finished, going straight to encoding")
             return total
         if done:
             self.log.emit(f"Continuing after frame {done}")
-        else:
-            shutil.rmtree(masks_dir, ignore_errors=True)
         os.makedirs(masks_dir, exist_ok=True)
         job_file = os.path.join(masks_dir, 'job.json')
         _save_json(job_file, {'settings': settings})
@@ -2712,7 +2808,7 @@ class PreviewFrameWorker(QThread):
                 fd, tmp = tempfile.mkstemp(suffix='.bmp', prefix='alphacut_preview_'); os.close(fd)
                 cmd = [ffmpeg, '-ss', f'{seek_sec:.2f}', '-i', self.input_path, '-frames:v', '1', '-y',
                        *decode_filter_args(info, self.max_res), tmp]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=_SUBPROCESS_FLAGS)
+                proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=30, creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode != 0 or not os.path.isfile(tmp): self.error.emit("Failed to extract frame."); return
                 img = Image.open(tmp)
             self.status.emit("Running AI model..." if not self.chroma else "Keying the screen...")
@@ -2871,7 +2967,7 @@ class BenchmarkWorker(QThread):
                 fd, tmp = tempfile.mkstemp(suffix='.bmp', dir=tmp_dir); os.close(fd)
                 cmd = [ffmpeg, '-ss', f'{seek:.2f}', '-i', self.input_path, '-frames:v', '1', '-y',
                        *decode_filter_args(info, self.max_res), tmp]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=30,
                                       creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode == 0 and os.path.isfile(tmp):
                     frames.append(tmp)
@@ -3971,10 +4067,12 @@ class AlphaCutWindow(QMainWindow):
         self.combo_fmt.currentIndexChanged.connect(self._format_changed); sl.addWidget(self.combo_fmt)
         self.lbl_estimate = QLabel(""); self.lbl_estimate.setObjectName("subtitle"); sl.addWidget(self.lbl_estimate)
         w_qual, self.sl_quality, self.lbl_quality = make_slider(_tr("label.quality", "Quality"), 0, 100, 70, "%"); sl.addWidget(w_qual)
+        self.sl_quality.valueChanged.connect(self._update_estimate)
         self.quality_control = w_qual
         row = QHBoxLayout(); row.addWidget(QLabel(_tr("label.max_resolution", "Max Resolution")))
         self.spin_res = QSpinBox(); self.spin_res.setRange(0, 7680); self.spin_res.setSingleStep(240)
         self.spin_res.setValue(0); self.spin_res.setSpecialValueText("Original"); self.spin_res.setSuffix("px")
+        self.spin_res.valueChanged.connect(self._update_estimate)
         row.addWidget(self.spin_res); sl.addLayout(row)
         gpu_row = QHBoxLayout(); gpu_row.addWidget(QLabel(_tr("label.gpu_device", "GPU Device")))
         self.spin_gpu = QSpinBox(); self.spin_gpu.setRange(-1, 16); self.spin_gpu.setValue(-1)
@@ -4757,8 +4855,9 @@ class AlphaCutWindow(QMainWindow):
     def _update_estimate(self):
         if not self._video_info: return
         fmt = self._current_format()
-        est = estimate_output_size(self._video_info, fmt)
-        self.lbl_estimate.setText(f"~{est/1024:.1f} GB" if est > 1024 else f"~{est:.0f} MB" if est > 0 else "")
+        width, height = scaled_size(self._video_info['width'], self._video_info['height'], self.spin_res.value())
+        est = estimate_output_size({**self._video_info, 'width': width, 'height': height}, fmt, self.sl_quality.value())
+        self.lbl_estimate.setText(f"~{_size_text(est)}" if est > 0 else "")
 
     def _current_format(self):
         return self.combo_fmt.currentData() or 'mp4'
@@ -4985,15 +5084,6 @@ class AlphaCutWindow(QMainWindow):
             ext = format_extension(fmt)
             out, _ = QFileDialog.getSaveFileName(self, _tr("dialog.save_output", "Save Output"), default, f"*{ext};;All (*)")
             if not out: return
-        # Disk space check
-        if self._video_info:
-            est_mb = estimate_output_size(self._video_info, fmt)
-            try:
-                drive = os.path.splitdrive(out)[0] or '/'
-                free_mb = shutil.disk_usage(drive).free / (1024 * 1024)
-                if free_mb < est_mb * 2.5:
-                    self._log(f"WARNING: Low disk space! Need ~{est_mb*2.5:.0f} MB, have {free_mb:.0f} MB")
-            except Exception: pass
         self._begin_processing()
         roi, mask_edits = self._mask_controls()
         
@@ -5323,15 +5413,6 @@ def run_cli(args):
             _error(f"Output exists: {out} (use -y to overwrite)", input_path=inp, output_path=out)
             continue
         info = get_video_info(inp)
-        if info:
-            est_mb = estimate_output_size(info, fmt)
-            try:
-                drive = os.path.splitdrive(out)[0] or '/'
-                free_mb = shutil.disk_usage(drive).free / (1024 * 1024)
-                if free_mb < est_mb * 2.5:
-                    _out(f"WARNING: Low disk space! Need ~{est_mb*2.5:.0f} MB, have {free_mb:.0f} MB")
-            except Exception:
-                pass
         if use_json:
             _json_line({"type": "start", "input": inp, "output": out, "model": model_key, "format": fmt})
         else:
@@ -5537,6 +5618,8 @@ def run_pipe(args):
 
     print(f"PIPE: {sw}x{sh} @ {fps}fps | model={model_key.split('(')[0].strip()}", file=sys.stderr)
     print(f"PIPE_HEADER: {sw} {sh} {fps}", file=sys.stderr)
+    if hdr_note(info):
+        print(hdr_note(info), file=sys.stderr)
 
     engine = get_engine(model_key, log_fn=lambda m: print(m, file=sys.stderr),
                         gpu_device=args.gpu_device)
