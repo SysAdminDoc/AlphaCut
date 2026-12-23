@@ -128,7 +128,8 @@ U2Net references: [upstream project](https://github.com/xuebinqin/U-2-Net) and t
 ## Limits and troubleshooting
 
 - **Soft or missing edges:** inspect the mask, try another model and use the paint tools. Fine hair, motion blur and low-contrast backgrounds can need manual work.
-- Video exports require FFmpeg. Hardware encoder choices appear only when FFmpeg reports support; the CPU Windows build doesn't include CUDA inference.
+- Video exports require FFmpeg. Graphics card encoders (NVIDIA H.264, H.265 and AV1, Intel H.264 and H.265) appear only after a one-frame trial works on your PC. If one fails during a job, AlphaCut finishes with the matching software encoder and says so in the log.
+- The CPU Windows build doesn't include CUDA inference.
 - Animated GIF/WebP export keeps frames in memory. The app rejects unsafe estimates by default. Prefer video or PNG sequences for long clips. `ALPHACUT_ANIMATION_MEMORY_LIMIT_MB` sets the budget; `--allow-large-animation` deliberately overrides the refusal and can exhaust RAM.
 - **Interrupted jobs:** start the same video again to continue. AlphaCut keeps the finished masks in `~/.alphacut`, and it starts over if the source file, model or a mask setting changed. A new background, format or quality reuses the masks. If encoding fails, the next run goes straight back to encoding.
 - **Temporary space:** only masks are stored while a video is processed, usually a small fraction of the source size. The export needs room next to the output file.

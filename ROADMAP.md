@@ -11,15 +11,6 @@ Remaining work only. Release history is in docs/RELEASES.md and the local CHANGE
 
 Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by running commit `98e1c43`.
 
-### P0
-
-- [ ] P0 — Move to Pillow 13
-  - Why: AlphaCut opens images people receive from others, and 12.3.0 has a critical JPEG flaw.
-  - Evidence: GHSA-8g5g-8vmr-9782 (critical), GHSA-78g4-xqwv-q3g8 and GHSA-c6hw-5grf-ff96 (high), all fixed in 13.0.0.
-  - Touches: requirements*.txt, requirements-build.lock, distribution notices, `Image.fromarray` calls
-  - Acceptance: WHEN the dependency audit runs on each profile, it SHALL report no critical or high entry, and the test suite SHALL pass on Pillow 13.
-  - Complexity: S
-
 ### P1
 
 - [ ] P1 — Make the CUDA profile use the GPU (extends "Verify CUDA, DirectML and CoreML")
@@ -29,39 +20,11 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Acceptance: WHEN the CUDA profile is installed fresh on a supported NVIDIA PC, `--runtime-info` and a real job SHALL both report CUDA. WHEN a requested provider can't start, the system SHALL name the reason. JSON and pipe output SHALL stay clean.
   - Complexity: M
 
-- [ ] P1 — Export odd-sized video
-  - Why: MP4 and HEVC fail at the very end, after every frame is done.
-  - Evidence: reproduced at 321x181.
-  - Touches: AlphaCut.py (`_encode`), new test
-  - Acceptance: WHEN width or height is odd and the format needs even sizes, the system SHALL pad by one pixel and finish.
-  - Complexity: S
-
-- [ ] P1 — Respect rotation in phone photos and video
-  - Why: portrait photos export sideways, and resizing uses the wrong side.
-  - Evidence: reproduced both.
-  - Touches: AlphaCut.py (image open paths, `get_video_info`), new tests
-  - Acceptance: WHEN a file carries a rotation, previews, sizes, `--max-res` and exports SHALL all use the upright picture.
-  - Complexity: S
-
-- [ ] P1 — Offer hardware encoders only when they work, and add AV1 on NVIDIA
-  - Why: an encoder that FFmpeg lists can still fail on this PC, and today that costs the finished frames.
-  - Evidence: reproduced. QSV was offered on a PC where it can't start. av1_nvenc worked there and isn't offered.
-  - Touches: AlphaCut.py (encoder detection, format list), docs/GUIDE.md, tests
-  - Acceptance: WHEN an encoder fails a one-frame trial, the system SHALL not offer it. WHEN it fails during a job, the system SHALL finish with the software encoder and say so.
-  - Complexity: S
-
 - [ ] P1 — Give a true disk-space figure before a job starts
   - Why: a long job fills the drive partway through.
   - Evidence: reproduced. It asks for 7 GB where about 240 GB is needed (computed). The streaming item in P2 removes most of the need.
   - Touches: AlphaCut.py (both disk checks), new test
   - Acceptance: WHEN free space is below the frames plus output estimate, the system SHALL stop before extraction and show both numbers.
-  - Complexity: S
-
-- [ ] P1 — Give batch outputs unique names
-  - Why: two inputs with the same name overwrite each other.
-  - Evidence: reproduced with clip.mp4 and clip.mov.
-  - Touches: AlphaCut.py (`generate_output_name` and its batch callers), new test
-  - Acceptance: WHEN two jobs in one batch would write the same path, the system SHALL number the later one, in the window and on the command line.
   - Complexity: S
 
 - [ ] P1 — Make failures visible and leave a log behind

@@ -204,6 +204,112 @@ def test_batch_does_not_take_an_older_file_for_a_finished_job(engine, tmp_path):
     assert done == [] and errors == ['Could not read video.'] and totals == [(0, 1)]
 
 
+@pytest.mark.parametrize('fmt,size', [('mp4', (34, 22)), ('hevc', (34, 22)), ('av1', (66, 66)), ('webm', (33, 21)), ('fg_alpha', (34, 22))])
+def test_odd_sized_video_exports(engine, tmp_path, fmt, size):
+    source = tmp_path / 'odd.mkv'
+    odd = '65x65' if fmt == 'av1' else '33x21'  # AV1 needs at least 64 pixels each way.
+    subprocess.run([AlphaCut.find_ffmpeg(), '-v', 'error', '-f', 'lavfi', '-i', f'color=white:s={odd}:r=5:d=1',
+                    '-c:v', 'ffv1', '-pix_fmt', 'bgr0', str(source)], check=True)
+    job = Job(source, tmp_path / 'out.mp4', fmt)
+    assert job.errors == []
+    info = AlphaCut.get_video_info(job.finished[0])
+    assert (info['width'], info['height']) == size
+    raw = subprocess.run([AlphaCut.find_ffmpeg(), '-v', 'error', '-i', job.finished[0], '-frames:v', '1',
+                          '-f', 'rawvideo', '-pix_fmt', 'gray', '-'], check=True, capture_output=True).stdout
+    assert min(raw) > 225, 'the added edge repeats the picture instead of a black line'
+
+
+@pytest.fixture
+def same_names(tmp_path):
+    """Three pictures whose names differ only in the file type."""
+    folder = tmp_path / 'in'
+    folder.mkdir()
+    for ext, color in (('png', 'red'), ('bmp', 'lime'), ('webp', 'blue')):
+        Image.new('RGB', (8, 8), color).save(folder / f'photo.{ext}', lossless=True)
+    return folder
+
+
+def _colors(folder):
+    return {Image.open(folder / name).convert('RGB').getpixel((4, 4)) for name in os.listdir(folder)}
+
+
+EVERY_COLOR = {(255, 0, 0), (0, 255, 0), (0, 0, 255)}
+
+
+def test_same_named_files_each_get_an_output_in_the_window(engine, same_names, tmp_path, monkeypatch):
+    from types import SimpleNamespace as Fake
+    out, made = tmp_path / 'out', []
+    out.mkdir()
+    monkeypatch.setattr(AlphaCut.QFileDialog, 'getExistingDirectory', lambda *a: str(out))
+    monkeypatch.setattr(AlphaCut, 'BatchWorker', lambda jobs: made.extend(jobs) or (_ for _ in ()).throw(StopIteration))
+    number, switch = Fake(value=lambda: 0), Fake(isChecked=lambda: False)
+    window = Fake(_batch_jobs=[str(p) for p in sorted(same_names.iterdir())], _batch_job_settings={},
+                  _get_compositing_params=dict, _mask_controls=lambda: (None, None), _begin_processing=lambda: None,
+                  chk_audio=switch, chk_fp16=switch, **{name: number for name in (
+                      'spin_res', 'spin_gpu', 'sl_edge', 'sl_shift', 'sl_temporal', 'sl_frame_skip', 'sl_quality')})
+    with pytest.raises(StopIteration):
+        AlphaCut.AlphaCutWindow._start_batch(window, 'any', 'png_seq', '{name}')
+    assert sorted(os.path.basename(job['output']) for job in made) == ['photo (2).png', 'photo (3).png', 'photo.png']
+
+    monkeypatch.setattr(AlphaCut.QFileDialog, 'getExistingDirectory', lambda *a: str(same_names))
+    made.clear()
+    with pytest.raises(StopIteration):
+        AlphaCut.AlphaCutWindow._start_batch(window, 'any', 'png_seq', '{name}')
+    assert not {job['output'] for job in made} & {job['input'] for job in made}, 'a source is never overwritten'
+
+
+@pytest.mark.parametrize('named', [False, True])
+def test_same_named_files_each_get_an_output_on_the_command_line(engine, same_names, tmp_path, named):
+    sources = [str(p) for p in sorted(same_names.iterdir())]
+    out = tmp_path / 'out'
+    out.mkdir()
+    args = AlphaCut.build_parser().parse_args(['-i', *sources, *(['-o', str(out / 'cut.png')] if named else [])])
+    args.audio = True
+    AlphaCut.run_cli(args)
+    if not named:
+        for path in same_names.glob('*_alphacut*'):
+            path.rename(out / path.name)
+    assert len(os.listdir(out)) == 3 and _colors(out) == EVERY_COLOR
+
+
+def test_same_named_files_each_get_an_output_from_a_watched_folder(engine, same_names, tmp_path):
+    out = tmp_path / 'out'
+    args = AlphaCut.build_parser().parse_args(['--watch-folder', str(same_names), '--watch-output', str(out), '--watch-once',
+                                               '--watch-stable-seconds', '0', '--watch-interval', '0.2'])
+    AlphaCut.run_watch_folder(args)
+    pictures = tmp_path / 'pictures'
+    pictures.mkdir()
+    for path in out.glob('*.png'):
+        path.rename(pictures / path.name)
+    assert len(os.listdir(pictures)) == 3 and _colors(pictures) == EVERY_COLOR
+
+
+def test_only_encoders_that_pass_a_trial_are_offered(monkeypatch):
+    listing = subprocess.CompletedProcess([], 0, stdout=' V....D h264_nvenc\n V....D av1_nvenc\n V..... h264_qsv\n', stderr='')
+
+    def run(cmd, **kwargs):
+        if '-encoders' in cmd:
+            return listing
+        name = cmd[cmd.index('-c:v') + 1]
+        return subprocess.CompletedProcess(cmd, 1 if name == 'h264_qsv' else 0)
+    monkeypatch.setattr(AlphaCut.subprocess, 'run', run)
+    assert AlphaCut.detect_hardware_encoders('ffmpeg') == {'h264_nvenc', 'av1_nvenc'}
+
+    monkeypatch.setattr(AlphaCut, 'detect_hardware_encoders', lambda: {'h264_nvenc', 'av1_nvenc'})
+    offered = set(AlphaCut.available_output_formats().values())
+    assert {'mp4_nvenc', 'av1_nvenc'} <= offered and not {'mp4_qsv', 'hevc_nvenc'} & offered
+
+
+def test_failing_hardware_encoder_hands_over_to_software(engine, clip, tmp_path, monkeypatch):
+    real = AlphaCut.video_codec_args
+    broken = (['-c:v', 'no_such_encoder'], 'yuv420p', '')
+    monkeypatch.setattr(AlphaCut, 'video_codec_args', lambda fmt, q: broken if fmt == 'hevc_qsv' else real(fmt, q))
+    job = Job(clip, tmp_path / 'out.mp4', 'hevc_qsv')
+    assert job.errors == [] and job.said('the processor does it instead')
+    assert AlphaCut.get_video_info(job.finished[0])['codec'] == 'hevc'
+    assert engine.calls == 10, 'the masks are reused'
+
+
 def test_missing_background_image_fails_before_the_work_starts(engine, clip, tmp_path):
     job = Job(clip, tmp_path / 'out', bg_image_path=str(tmp_path / 'gone.png'))
     assert engine.calls == 0 and job.finished == [] and 'background image' in job.errors[0]
@@ -219,6 +325,40 @@ def test_portrait_phone_video_is_measured_upright(clip, tmp_path, engine):
     job = Job(turned, tmp_path / 'out')
     first = Image.open(os.path.join(job.finished[0], 'frame_000001.png'))
     assert first.size == (32, 64)
+
+
+@pytest.fixture
+def portrait_photo(tmp_path):
+    """A photo stored 64x32 with a note to turn it. Upright it is 32x64 with the bright half on top."""
+    stored = Image.new('RGB', (64, 32), (20, 20, 20))
+    stored.paste((240, 240, 240), (0, 0, 32, 32))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    path = tmp_path / 'photo.jpg'
+    stored.save(path, exif=exif, quality=95)
+    return path
+
+
+@pytest.mark.parametrize('max_res,size', [(0, (32, 64)), (32, (16, 32))])
+def test_portrait_photos_stay_upright_everywhere(engine, portrait_photo, tmp_path, max_res, size):
+    AlphaCut.ImageProcessWorker(str(portrait_photo), str(tmp_path / 'window.png'), 'any', max_res).run()
+    args = AlphaCut.build_parser().parse_args(['-i', str(portrait_photo), '-o', str(tmp_path / 'cli.png'), '-y', '--max-res', str(max_res)])
+    args.audio = True
+    AlphaCut.run_cli(args)
+    for name in ('window.png', 'cli.png'):
+        out = Image.open(tmp_path / name)
+        assert out.size == size
+        assert out.getpixel((size[0] // 2, 2))[3] > 220 and out.getpixel((size[0] // 2, size[1] - 3))[3] < 40
+
+
+def test_portrait_photo_preview_and_background_are_upright(engine, portrait_photo, tmp_path):
+    shown, errors = [], []
+    preview = AlphaCut.PreviewFrameWorker(str(portrait_photo), 'any', 0)
+    preview.result.connect(lambda original, *rest: shown.append((original.width(), original.height())))
+    preview.error.connect(errors.append)
+    preview.run()
+    assert errors == [] and shown == [(32, 64)]
+    assert AlphaCut.open_background(str(portrait_photo)).size == (32, 64)
 
 
 @pytest.mark.parametrize('nominal,average,expected', [

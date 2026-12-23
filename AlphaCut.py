@@ -19,6 +19,7 @@ import sys, os, subprocess, shutil, json, tempfile, time, traceback, glob, argpa
 import threading, queue
 import urllib.request, urllib.error
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 # Windows: suppress console windows from FFmpeg subprocesses
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
@@ -199,7 +200,7 @@ _bootstrap()
 # ═══════════════════════════════════════════════════════════════════════════════
 import math
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation
 import onnxruntime as ort
 _HAS_QT = False
@@ -383,15 +384,21 @@ OUTPUT_FORMATS = {
 HARDWARE_OUTPUT_FORMATS = {
     "MP4 H.264 NVENC (.mp4) - NVIDIA GPU": "mp4_nvenc",
     "MP4 H.265/HEVC NVENC (.mp4) - NVIDIA GPU": "hevc_nvenc",
+    "MP4 AV1 NVENC (.mp4) - NVIDIA GPU": "av1_nvenc",
     "MP4 H.264 QSV (.mp4) - Intel GPU": "mp4_qsv",
     "MP4 H.265/HEVC QSV (.mp4) - Intel GPU": "hevc_qsv",
+}
+# The FFmpeg encoder behind each hardware format.
+HARDWARE_ENCODERS = {
+    'mp4_nvenc': 'h264_nvenc', 'hevc_nvenc': 'hevc_nvenc', 'av1_nvenc': 'av1_nvenc',
+    'mp4_qsv': 'h264_qsv', 'hevc_qsv': 'hevc_qsv',
 }
 
 OUTPUT_EXTENSIONS = {
     'prores': '.mov', 'webm': '.webm', 'png_seq': '', 'greenscreen': '.mp4',
     'matte': '.mov', 'mp4': '.mp4', 'hevc': '.mp4', 'webp_anim': '.webp',
     'gif_anim': '.gif', 'fg_alpha': '.mp4', 'av1': '.mp4', 'png': '.png',
-    'mp4_nvenc': '.mp4', 'hevc_nvenc': '.mp4', 'mp4_qsv': '.mp4', 'hevc_qsv': '.mp4',
+    'mp4_nvenc': '.mp4', 'hevc_nvenc': '.mp4', 'av1_nvenc': '.mp4', 'mp4_qsv': '.mp4', 'hevc_qsv': '.mp4',
 }
 
 ALL_OUTPUT_FORMAT_VALUES = tuple(dict.fromkeys(
@@ -461,6 +468,7 @@ def normalize_encoder_format(fmt):
         'mp4_qsv': 'mp4',
         'hevc_nvenc': 'hevc',
         'hevc_qsv': 'hevc',
+        'av1_nvenc': 'av1',
     }.get(fmt, fmt)
 
 # What goes behind the subject in formats that can't store transparency.
@@ -500,6 +508,9 @@ def video_codec_args(fmt, quality):
     if fmt == 'av1':
         crf = int(40 - q * 22)
         return ['-c:v', 'libsvtav1', '-crf', str(crf), '-preset', '6', *mp4], 'yuv420p', f"CRF={crf}"
+    if fmt == 'av1_nvenc':
+        level = int(42 - q * 22)
+        return ['-c:v', 'av1_nvenc', '-preset', 'p4', '-cq:v', str(level), *mp4], 'yuv420p', f"level={level}"
     if fmt == 'greenscreen':
         crf = int(30 - q * 16)
         return ['-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf)], 'yuv420p', f"CRF={crf}"
@@ -521,9 +532,15 @@ def video_codec_args(fmt, quality):
 # FFmpeg's default scaler shifts 8-bit colors by up to 5 levels.
 _SCALE_FLAGS = 'flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp'
 
-def encode_color_filter(pix_fmt):
-    """Convert RGB frames to tagged BT.709. Without this FFmpeg writes untagged BT.601."""
-    return (f'scale=out_color_matrix=bt709:out_range=tv:{_SCALE_FLAGS},format={pix_fmt},'
+def encode_color_filter(pix_fmt, size):
+    """Convert RGB frames to tagged BT.709. Without this FFmpeg writes untagged BT.601.
+
+    4:2:0 video needs even sizes, so an odd *size* gets its last column or row repeated."""
+    (width, height), even = size, ''
+    if pix_fmt == 'yuv420p' and (width % 2 or height % 2):
+        even = (f'format=gbrp,pad={width + width % 2}:{height + height % 2},'
+                f'fillborders=right={width % 2}:bottom={height % 2}:mode=smear,')
+    return (f'{even}scale=out_color_matrix=bt709:out_range=tv:{_SCALE_FLAGS},format={pix_fmt},'
             'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709')
 
 
@@ -533,6 +550,22 @@ def source_color_filter(info):
         return ''
     hd = info['width'] >= 1280 or info['height'] > 576
     return f"setparams=colorspace={'bt709' if hd else 'smpte170m'}"
+
+
+def open_image(path):
+    """Open a picture upright. Phones save portrait photos sideways with a note to turn them."""
+    with Image.open(path) as img:
+        return ImageOps.exif_transpose(img)
+
+
+def open_background(path):
+    """Open the background picture, or return None when none was chosen."""
+    if not path:
+        return None
+    try:
+        return open_image(path).convert('RGB')
+    except OSError as e:
+        raise JobError(f"The background image can't be opened: {e}") from None
 
 
 def scaled_size(width, height, max_res):
@@ -550,8 +583,19 @@ def decode_filter_args(info, max_res=0):
     return ['-vf', ','.join(f for f in filters if f)]
 
 
+def _encoder_works(ffmpeg, name):
+    """Encode one small frame. FFmpeg also lists encoders this PC has no hardware or driver for."""
+    cmd = [ffmpeg, '-v', 'error', '-f', 'lavfi', '-i', 'color=s=256x256:d=0.1', '-frames:v', '1',
+           '-pix_fmt', 'yuv420p', '-c:v', name, '-f', 'null', '-']
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                              creationflags=_SUBPROCESS_FLAGS).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def detect_hardware_encoders(ffmpeg=None):
-    """Return available FFmpeg hardware encoder names."""
+    """Return the FFmpeg hardware encoders that work on this PC."""
     global _HW_ENCODER_CACHE
     use_cache = ffmpeg is None
     if use_cache and _HW_ENCODER_CACHE is not None:
@@ -570,8 +614,10 @@ def detect_hardware_encoders(ffmpeg=None):
         _log_warning(f"Hardware encoder detection exited {result.returncode}: {(result.stderr or '')[-300:]}")
         return set()
     output = (result.stdout or '').lower()
-    encoders = {name for name in ('h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'hevc_qsv')
-                if name in output}
+    listed = [name for name in HARDWARE_ENCODERS.values() if name in output]
+    with ThreadPoolExecutor() as pool:
+        works = pool.map(lambda name: _encoder_works(ffmpeg, name), listed)
+        encoders = {name for name, ok in zip(listed, works) if ok}
     if use_cache:
         _HW_ENCODER_CACHE = set(encoders)
     return encoders
@@ -580,14 +626,8 @@ def available_output_formats():
     """Return CPU formats plus hardware formats detected on this machine."""
     formats = dict(OUTPUT_FORMATS)
     encoders = detect_hardware_encoders()
-    if 'h264_nvenc' in encoders:
-        formats["MP4 H.264 NVENC (.mp4) - NVIDIA GPU"] = "mp4_nvenc"
-    if 'hevc_nvenc' in encoders:
-        formats["MP4 H.265/HEVC NVENC (.mp4) - NVIDIA GPU"] = "hevc_nvenc"
-    if 'h264_qsv' in encoders:
-        formats["MP4 H.264 QSV (.mp4) - Intel GPU"] = "mp4_qsv"
-    if 'hevc_qsv' in encoders:
-        formats["MP4 H.265/HEVC QSV (.mp4) - Intel GPU"] = "hevc_qsv"
+    formats.update({label: fmt for label, fmt in HARDWARE_OUTPUT_FORMATS.items()
+                    if HARDWARE_ENCODERS[fmt] in encoders})
     return formats
 
 _LOCALE = {}
@@ -675,6 +715,16 @@ def generate_output_name(input_path, pattern, model_key, fmt):
     name = name.replace('{format}', fmt).replace('{date}', now[0]).replace('{time}', now[1])
     ext = format_extension(fmt)
     return os.path.join(os.path.dirname(input_path), f"{name}{ext}")
+
+def unique_output(path, taken):
+    """Number *path* if another job in this run already writes it. *taken* holds the paths given out so far."""
+    base, ext = os.path.splitext(path)
+    number, candidate = 2, path
+    while (key := os.path.normcase(os.path.abspath(candidate))) in taken:
+        candidate = f"{base} ({number}){ext}"
+        number += 1
+    taken.add(key)
+    return candidate
 
 def _stable_resume_id(input_path):
     """Return a process-stable resume ID for an input path."""
@@ -2023,7 +2073,14 @@ class ProcessingWorker(QThread):
             self._load_background((sw, sh))
             total = self._make_masks(ffmpeg, masks_dir, info)
             self.status.emit("Encoding output...")
-            out = self._encode(ffmpeg, masks_dir, fps, info, total)
+            try:
+                out = self._encode(ffmpeg, masks_dir, fps, info, total)
+            except JobError as e:
+                if self.output_format not in HARDWARE_ENCODERS:
+                    raise
+                self.log.emit(f"WARNING: The graphics card could not encode this video, so the processor does it instead.\n{e}")
+                self.output_format = normalize_encoder_format(self.output_format)
+                out = self._encode(ffmpeg, masks_dir, fps, info, total)
             if out and (os.path.isfile(out) or os.path.isdir(out)):
                 shutil.rmtree(masks_dir, ignore_errors=True)
                 self.progress.emit(100)
@@ -2042,14 +2099,10 @@ class ProcessingWorker(QThread):
             if preview_dir: shutil.rmtree(preview_dir, ignore_errors=True)
 
     def _load_background(self, size):
-        if not self.bg_image_path:
-            return
-        try:
-            with Image.open(self.bg_image_path) as img:
-                self._bg_image = img.convert('RGB').resize(size, Image.Resampling.LANCZOS)
-        except OSError as e:
-            raise JobError(f"The background image can't be opened: {e}") from None
-        self.log.emit(f"Background image: {os.path.basename(self.bg_image_path)}")
+        picture = open_background(self.bg_image_path)
+        if picture:
+            self._bg_image = picture.resize(size, Image.Resampling.LANCZOS)
+            self.log.emit(f"Background image: {os.path.basename(self.bg_image_path)}")
 
     def _mask_settings(self):
         """Everything that changes a mask. Saved masks are reused only when all of it matches."""
@@ -2281,7 +2334,7 @@ class ProcessingWorker(QThread):
         except ValueError as e:
             raise JobError(str(e)) from None
         self.log.emit(f"Encoding: {fmt} ({note})")
-        video_args = ['-vf', encode_color_filter(pix_fmt), *codec_args]
+        video_args = ['-vf', encode_color_filter(pix_fmt, size), *codec_args]
         audio = {}
         if self.keep_audio and info.get('has_audio') and fmt != 'matte':
             audio = {'audio_path': self.input_path,
@@ -2435,7 +2488,7 @@ class ThumbnailLoader(QThread):
                 break
             try:
                 if os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS:
-                    img = Image.open(path)
+                    img = open_image(path)
                     img.thumbnail((80, 60), Image.Resampling.LANCZOS)
                     pixmap = QPixmap.fromImage(pil_to_qimage(img.convert('RGBA')))
                     if not pixmap.isNull():
@@ -2490,8 +2543,7 @@ class PreviewFrameWorker(QThread):
         try:
             ext = os.path.splitext(self.input_path)[1].lower()
             if ext in IMAGE_EXTENSIONS:
-                img = Image.open(self.input_path)
-                img.load()
+                img = open_image(self.input_path)
                 w, h = img.size
                 if self.max_res > 0 and max(w, h) > self.max_res:
                     ratio = self.max_res / max(w, h)
@@ -2519,10 +2571,7 @@ class PreviewFrameWorker(QThread):
                 mask = engine.refine_mask(mask, self.edge_softness, self.mask_shift, 0)
             if self.mask_edits:
                 mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
-            bg_image = None
-            if self.bg_image_path and os.path.isfile(self.bg_image_path):
-                try: bg_image = Image.open(self.bg_image_path); bg_image.load()
-                except Exception: pass
+            bg_image = open_background(self.bg_image_path)
             result, current_mask = AlphaCutEngine.render(
                 img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
                 self.spill_color, self.bg_color, bg_image)
@@ -2573,8 +2622,8 @@ class ImageProcessWorker(QThread):
         try:
             self.status.emit("Loading image...")
             self.progress.emit(10)
-            img = Image.open(self.input_path)
-            img.load()
+            img = open_image(self.input_path)
+            bg_image = open_background(self.bg_image_path)
             w, h = img.size
             self.log.emit(f"Image: {w}x{h} | {os.path.basename(self.input_path)}")
             if self.max_res > 0 and max(w, h) > self.max_res:
@@ -2598,12 +2647,6 @@ class ImageProcessWorker(QThread):
             if self.mask_edits:
                 mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
             self.progress.emit(70)
-            bg_image = None
-            if self.bg_image_path and os.path.isfile(self.bg_image_path):
-                try:
-                    bg_image = Image.open(self.bg_image_path); bg_image.load()
-                except Exception:
-                    pass
             result, _ = AlphaCutEngine.render(
                 img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
                 self.spill_color, self.bg_color, bg_image)
@@ -2666,11 +2709,7 @@ class BenchmarkWorker(QThread):
             self.status.emit(_trf("status.benchmark_extracting", "Benchmark: extracting {count} sample frames...", count=n))
             tmp_dir = tempfile.mkdtemp(prefix='alphacut_bench_')
 
-            # Load background image once if needed
-            bg_image = None
-            if self.bg_image_path and os.path.isfile(self.bg_image_path):
-                try: bg_image = Image.open(self.bg_image_path); bg_image.load()
-                except Exception: pass
+            bg_image = open_background(self.bg_image_path)
 
             # Extract N evenly spaced frames
             frames = []
@@ -4364,7 +4403,7 @@ class AlphaCutWindow(QMainWindow):
 
         if self._is_image:
             try:
-                im = Image.open(path); w, h = im.size; im.close()
+                w, h = open_image(path).size
                 self.s_res._val.setText(f"{w}x{h}")
                 self.s_fps._val.setText("n/a"); self.s_dur._val.setText(_tr("media.image", "image"))
                 self.s_frm._val.setText("1"); self.info_w.setVisible(True)
@@ -4812,14 +4851,14 @@ class AlphaCutWindow(QMainWindow):
         if not out_dir: return
         comp = self._get_compositing_params()
         roi, mask_edits = self._mask_controls()
-        jobs = []
+        jobs, taken = [], {os.path.normcase(os.path.abspath(path)) for path in self._batch_jobs}
         for row, path in enumerate(self._batch_jobs):
             overrides = self._batch_job_settings.get(row, {})
             job_model = overrides.get('model_key') or model_key
             is_image = os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
             job_fmt = 'png' if is_image else (overrides.get('format') or fmt)
             out_name = generate_output_name(path, pattern, job_model, job_fmt)
-            out_path = os.path.join(out_dir, os.path.basename(out_name))
+            out_path = unique_output(os.path.join(out_dir, os.path.basename(out_name)), taken)
             jobs.append({'input': path, 'output': out_path, 'model_key': job_model, 'format': job_fmt,
                          'type': 'image' if is_image else 'video',
                          'max_res': self.spin_res.value(), 'edge': self.sl_edge.value(),
@@ -4935,7 +4974,8 @@ def _cli_process_image(inp, out, model_key, args, bg_color, log_fn=print):
     log_fn(f"  Model: {model_key}")
     log_fn(f"  Output: {out}")
     try:
-        img = Image.open(inp); img.load()
+        img = open_image(inp)
+        bg_image = open_background(args.bg_image)
         w, h = img.size
         log_fn(f"  Size: {w}x{h}")
         if args.max_res > 0 and max(w, h) > args.max_res:
@@ -4946,10 +4986,6 @@ def _cli_process_image(inp, out, model_key, args, bg_color, log_fn=print):
         mask = engine.predict_mask(img)
         if args.edge > 0 or args.shift != 0:
             mask = engine.refine_mask(mask, args.edge, args.shift, 0)
-        bg_image = None
-        if args.bg_image and os.path.isfile(args.bg_image):
-            try: bg_image = Image.open(args.bg_image); bg_image.load()
-            except Exception: pass
         result, _ = AlphaCutEngine.render(img, mask, args.shadow, args.invert, args.spill,
                                           args.spill_color, bg_color, bg_image)
         result.save(out, 'PNG')
@@ -5062,6 +5098,7 @@ def run_cli(args):
             _error(f"Invalid --bg-color: {args.bg_color} (use R,G,B format)")
             _finish()
 
+    taken = set()
     for inp in args.input:
         if not os.path.isfile(inp):
             _error(f"File not found: {inp}", input_path=inp)
@@ -5070,7 +5107,7 @@ def run_cli(args):
         # Detect image input
         ext = os.path.splitext(inp)[1].lower()
         if ext in IMAGE_EXTENSIONS:
-            out = args.output if args.output else os.path.splitext(inp)[0] + '_alphacut.png'
+            out = unique_output(args.output or os.path.splitext(inp)[0] + '_alphacut.png', taken)
             if os.path.exists(out) and not args.overwrite:
                 _error(f"Output exists: {out} (use -y to overwrite)", input_path=inp, output_path=out)
                 continue
@@ -5086,10 +5123,7 @@ def run_cli(args):
         if not find_ffmpeg():
             _error("FFmpeg not found - required for video processing.", input_path=inp)
             continue
-        if args.output:
-            out = args.output
-        else:
-            out = generate_output_name(inp, "{name}_alphacut", model_key, fmt)
+        out = unique_output(args.output or generate_output_name(inp, "{name}_alphacut", model_key, fmt), taken)
         if os.path.exists(out) and not args.overwrite:
             _error(f"Output exists: {out} (use -y to overwrite)", input_path=inp, output_path=out)
             continue
@@ -5182,6 +5216,7 @@ def run_watch_folder(args):
     retry_after = {}
     processed_count = 0
     failed_count = 0
+    outputs, taken = {}, set()
 
     _watch_event(
         use_json, 'watch_start',
@@ -5216,6 +5251,9 @@ def run_watch_folder(args):
                 continue
 
             cli_args = _watch_build_cli_args(args, path, output_dir, preset_options)
+            if outputs.get(path, ('',))[0] != cli_args.output:
+                outputs[path] = (cli_args.output, unique_output(cli_args.output, taken))
+            cli_args.output = outputs[path][1]
             _watch_event(use_json, 'watch_process_start', input=path, output=cli_args.output)
             exit_code = 0
             try:
@@ -5302,14 +5340,13 @@ def run_pipe(args):
                 bg_color = tuple(parts)
         except ValueError:
             pass
-    bg_image = None
-    if args.bg_image and os.path.isfile(args.bg_image):
-        try:
-            bg_image = Image.open(args.bg_image)
-            bg_image.load()
-            bg_image = bg_image.convert('RGB').resize((sw, sh), Image.Resampling.LANCZOS)
-        except Exception:
-            bg_image = None
+    try:
+        bg_image = open_background(args.bg_image)
+    except JobError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
+    if bg_image:
+        bg_image = bg_image.resize((sw, sh), Image.Resampling.LANCZOS)
 
     print(f"PIPE: {sw}x{sh} @ {fps}fps | model={model_key.split('(')[0].strip()}", file=sys.stderr)
     print(f"PIPE_HEADER: {sw} {sh} {fps}", file=sys.stderr)
