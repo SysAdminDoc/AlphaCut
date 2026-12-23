@@ -23,7 +23,7 @@ def _build_parser():
     tree = ast.parse(source)
     ns = {'argparse': argparse, '__builtins__': __builtins__}
     wanted_assignments = {'__version__', 'OUTPUT_FORMATS', 'HARDWARE_OUTPUT_FORMATS',
-                          'ALL_OUTPUT_FORMAT_VALUES'}
+                          'ALL_OUTPUT_FORMAT_VALUES', 'DESTINATIONS'}
     for node in tree.body:
         if isinstance(node, ast.Assign):
             target_names = {t.id for t in node.targets if isinstance(t, ast.Name)}
@@ -143,6 +143,17 @@ def test_invalid_format_rejected():
         assert False, "Should have raised SystemExit"
     except SystemExit:
         pass
+
+
+def test_program_name_picks_the_format(capsys):
+    parser = _build_parser()
+    assert parser.parse_args([]).format == 'mp4'
+    assert parser.parse_args(['--for', 'resolve']).format == 'prores'
+    assert parser.parse_args(['--for', 'obs']).format == 'webm'
+    assert parser.parse_args(['--for', 'capcut', '-f', 'gif_anim']).format == 'gif_anim', 'the last one wins'
+    with pytest.raises(SystemExit):
+        parser.parse_args(['--for', 'vegas'])
+    assert "unknown program 'vegas' (choose from premiere," in capsys.readouterr().err
 
 
 def test_gpu_device_flag():

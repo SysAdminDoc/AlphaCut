@@ -82,6 +82,16 @@ def test_choices_survive_a_changed_model_list(open_window, monkeypatch):
     assert second.sl_quality.value() == 55
 
 
+def test_program_picks_the_format(open_window):
+    window = open_window()
+    for index, (name, fmt) in enumerate(AlphaCut.DESTINATIONS.values(), 1):
+        window.combo_dest.setCurrentIndex(index)
+        window.combo_dest.activated.emit(index)
+        assert window._current_format() == fmt and window.combo_dest.currentText() == name
+    window.combo_fmt.setCurrentIndex(window.combo_fmt.findData('gif_anim'))
+    assert window.combo_dest.currentIndex() == 0, 'no program is named next to a format it was not picked for'
+
+
 def test_settings_from_older_versions_are_converted(open_window):
     window = open_window({'model_index': 7, 'format_index': 3, 'naming_index': 2, 'spill_color_index': 1, 'bg_index': 2,
                           'quality': 40, 'recent_files': ['a.mp4'], 'fp16': True})

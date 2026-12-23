@@ -153,6 +153,19 @@ def test_current_windows_directml_is_used(engine, windows_directml):
     assert Session.opened == [GPU]
 
 
+def test_mask_is_empty_when_nothing_is_there(engine, picture):
+    engine.load()
+    engine.config = {**engine.config, 'mean': [0, 0, 0], 'std': [1, 1, 1], 'min_response': 0}
+    ghost = engine.predict_mask(picture)
+    engine.config['min_response'] = 0.9
+    assert engine.predict_mask(picture).tobytes() == ghost.tobytes(), 'a clear subject gives the same mask as before'
+    engine.config['std'] = [200, 200, 200]  # the same picture with a strongest response of 0.005
+    assert engine.predict_mask(picture).getextrema() == (0, 0)
+    assert engine.predict_mask(picture, roi={'x': 0.25, 'y': 0.25, 'w': 0.5, 'h': 0.5}).getextrema() == (0, 0)
+    engine.config['min_response'] = 0
+    assert engine.predict_mask(picture).getextrema()[1] == 255
+
+
 @pytest.mark.skipif(sys.platform != 'win32', reason='reads a Windows file version')
 def test_file_versions_are_read_from_windows_files():
     assert AlphaCut._file_version(r'C:\Windows\System32\kernel32.dll')[0] == 10

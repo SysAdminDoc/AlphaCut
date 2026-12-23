@@ -288,7 +288,7 @@ _bootstrap()
 # ═══════════════════════════════════════════════════════════════════════════════
 import math
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageSequence
 from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation, uniform_filter
 import onnxruntime as ort
 _HAS_QT = False
@@ -402,7 +402,7 @@ def _load_model_registry():
                 'file': m['file'], 'url': url,
                 'size': tuple(m['input_size']), 'mean': tuple(m['mean']),
                 'std': tuple(m['std']), 'sigmoid': m.get('sigmoid', False),
-                'sha256': expected_hash,
+                'sha256': expected_hash, 'min_response': m.get('min_response', 0),
             }
         if models:
             return models
@@ -468,6 +468,15 @@ OUTPUT_FORMATS = {
     "FG + Alpha Pair (.mp4): NLE Import": "fg_alpha",
     "PNG Image Sequence": "png_seq",
 }
+
+# What each program opens with the background really gone: name on the command line -> (name in the window, format).
+# Reports disagree about transparent video in CapCut, but its chroma key works on a green screen.
+DESTINATIONS = {
+    'premiere': ('Adobe Premiere Pro', 'prores'), 'after-effects': ('Adobe After Effects', 'prores'),
+    'resolve': ('DaVinci Resolve', 'prores'), 'final-cut': ('Final Cut Pro', 'prores'),
+    'capcut': ('CapCut', 'greenscreen'), 'obs': ('OBS Studio', 'webm'), 'web': ('Web page', 'webm'),
+}
+ALPHA_FORMATS = {'prores', 'webm', 'webp_anim', 'gif_anim'}
 
 HARDWARE_OUTPUT_FORMATS = {
     "MP4 H.264 NVENC (.mp4) - NVIDIA GPU": "mp4_nvenc",
@@ -1501,6 +1510,8 @@ class AlphaCutEngine:
         pred = self._run(tensor)[0][:, 0, :, :]
         if cfg['sigmoid']: pred = 1.0 / (1.0 + np.exp(-pred))
         ma, mi = np.max(pred), np.min(pred)
+        if ma < cfg.get('min_response', 0):  # nobody there, and stretching the rest to full range would show ghosts
+            return Image.new('L', pil_img.size, 0)
         if ma - mi > 1e-6: pred = (pred - mi) / (ma - mi)
         pred = np.squeeze(pred)
         mask = Image.fromarray((np.clip(pred, 0, 1) * 255).astype(np.uint8), 'L')
@@ -2334,6 +2345,29 @@ class FrameWriter:
             _patiently(os.replace, self._part, self.path)
 
 
+def _has_clear_parts(frame):
+    """Return whether at least 1% of an RGBA frame is mostly see-through."""
+    return sum(frame.getchannel('A').histogram()[:128]) > 0.01 * frame.width * frame.height
+
+
+def transparency_survived(ffmpeg, path, number, size):
+    """Read back frame *number* of a finished export and look for its clear parts. None means it couldn't be read."""
+    try:
+        if path.lower().endswith(('.webp', '.gif')):  # these merge frames that look the same, so numbers can shift
+            with Image.open(path) as img:
+                return any(_has_clear_parts(frame.convert('RGBA')) for frame in ImageSequence.Iterator(img))
+        # FFmpeg's own VP9 decoder ignores transparency.
+        decoder = ['-c:v', 'libvpx-vp9'] if path.lower().endswith('.webm') else []
+        width, height = size
+        done = subprocess.run([ffmpeg, '-nostdin', '-v', 'error', *decoder, '-i', path, '-frames:v', '1',
+                               '-vf', f'select=eq(n\\,{number}),format=rgba,crop={width}:{height}:0:0',
+                               '-f', 'rawvideo', 'pipe:1'],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=_SUBPROCESS_FLAGS)
+        return _has_clear_parts(Image.frombytes('RGBA', size, done.stdout))
+    except (OSError, ValueError):
+        return None
+
+
 def _with_last_flag(items):
     """Yield (item, is_last) pairs."""
     items = iter(items)
@@ -2479,6 +2513,7 @@ class ProcessingWorker(QThread):
         lock = None if self.limit_seconds else _lock_folder(masks_dir)
         if not lock and not self.limit_seconds:
             self.log.emit("Another job is working on this video, so this one keeps its masks separate and can't be resumed.")
+        self._clear_frame = None  # the first frame with see-through parts, for checking the finished file
         private_dir = None if lock else tempfile.mkdtemp(prefix='alphacut_')
         masks_dir = private_dir or masks_dir
         self._encode_error = None
@@ -2494,6 +2529,8 @@ class ProcessingWorker(QThread):
                 self.log.emit(f"WARNING: The graphics card could not encode this video, so the processor does it instead.\n{e}")
                 self.output_format = normalize_encoder_format(self.output_format)
                 out = self._encode(ffmpeg, masks_dir, fps, info, total)
+            if out and self._clear_frame is not None:
+                self._check_transparency(ffmpeg, out, (sw, sh))
             if out and (os.path.isfile(out) or os.path.isdir(out)):
                 shutil.rmtree(masks_dir, ignore_errors=True)
                 self.progress.emit(100)
@@ -2511,6 +2548,17 @@ class ProcessingWorker(QThread):
         finally:
             if private_dir: shutil.rmtree(private_dir, ignore_errors=True)
             if lock: _unlock_folder(lock)
+
+    def _check_transparency(self, ffmpeg, path, size):
+        self.status.emit("Checking transparency...")
+        survived = transparency_survived(ffmpeg, path, self._clear_frame, size)
+        if survived is None:
+            self.log.emit("The transparency couldn't be checked, because this FFmpeg can't read the file back.")
+        elif survived:
+            self.log.emit("Transparency checked: the finished file has it.")
+        else:
+            raise JobError(f"{os.path.basename(path)} was written, but its background is solid. "
+                           "Choose PNG Image Sequence or try another FFmpeg build.")
 
     def _load_background(self, size):
         picture = open_background(self.bg_image_path)
@@ -2671,7 +2719,10 @@ class ProcessingWorker(QThread):
         with FrameReader(ffmpeg, self.input_path, info, self.max_res, self.limit_seconds and info['duration']) as reader:
             for img in reader:
                 if self._cancelled: raise JobCancelled
-                yield self._render(img, self._open_mask(masks_dir, count))
+                frame = self._render(img, self._open_mask(masks_dir, count))
+                if self._clear_frame is None and self.output_format in ALPHA_FORMATS and _has_clear_parts(frame):
+                    self._clear_frame = count
+                yield frame
                 count += 1
                 self.progress.emit(80 + int(count / total * 19))
                 self.status.emit(f"Encoding {self.output_format}... {count}/{total}")
@@ -4247,6 +4298,14 @@ class AlphaCutWindow(QMainWindow):
         self.combo_model.currentIndexChanged.connect(self._update_res_suggestion)
         self.combo_model.currentIndexChanged.connect(self._refresh_batch_settings_display)
         sl.addWidget(self.combo_model)
+        self.dest_row = QWidget(); dest = QHBoxLayout(self.dest_row); dest.setContentsMargins(0, 0, 0, 0)
+        dest.addWidget(QLabel(_tr("label.destination", "For use in")))
+        self.combo_dest = QComboBox(); self.combo_dest.addItem(_tr("combo.any_destination", "Any program"), '')
+        for key, (name, fmt_id) in DESTINATIONS.items():
+            self.combo_dest.addItem(_tr("destination.web", name) if key == 'web' else name, fmt_id)
+        self.combo_dest.setToolTip(_tr("tip.destination", "Picks the format this program opens with the background gone"))
+        self.combo_dest.activated.connect(self._destination_picked)
+        dest.addWidget(self.combo_dest, stretch=1); sl.addWidget(self.dest_row)
         lbl2 = QLabel(_tr("label.output_format", "Output Format")); lbl2.setObjectName("accent"); sl.addWidget(lbl2)
         self.combo_fmt = QComboBox()
         for name, fmt_id in OUTPUT_FORMATS.items():  # hardware encoders join once they pass a trial
@@ -4489,6 +4548,7 @@ class AlphaCutWindow(QMainWindow):
         self.spin_brush.setAccessibleName("Brush size")
         self.preview.setAccessibleName("Preview display")
         self.chk_audio.setAccessibleName("Keep original audio")
+        self.combo_dest.setAccessibleName("Program the export is for")
         self.chk_invert.setAccessibleName("Invert mask")
         self.chk_clean.setAccessibleName("Clean edge colors")
         self.chk_use_chroma.setAccessibleName("Use chroma-key")
@@ -4534,7 +4594,7 @@ class AlphaCutWindow(QMainWindow):
     def _configure_focus_order(self):
         order = [
             self.drop_zone, self.btn_browse, self.btn_batch, self.btn_recent,
-            self.combo_smart, self.combo_model, self.combo_fmt, self.sl_quality,
+            self.combo_smart, self.combo_model, self.combo_dest, self.combo_fmt, self.sl_quality,
             self.spin_res, self.spin_gpu, self.chk_audio,
             self.combo_naming, self.combo_presets, self.btn_save_preset,
             self.sl_edge, self.sl_shift, self.sl_temporal, self.sl_frame_skip,
@@ -4887,7 +4947,7 @@ class AlphaCutWindow(QMainWindow):
         self._input_path = path; self._batch_jobs = []
         self._batch_job_settings = {}
         self._is_image = is_image(path)
-        self.combo_fmt.setVisible(not self._is_image)
+        self.combo_fmt.setVisible(not self._is_image); self.dest_row.setVisible(not self._is_image)
         self.quality_control.setVisible(not self._is_image)
         self.grp_batch.setVisible(False); self.job_table.clear_all(); self.thumb_grid.clear_all()
         self.preview.clear_mask_edits()
@@ -5027,7 +5087,7 @@ class AlphaCutWindow(QMainWindow):
             self._toast_msg(_tr("toast.no_media", "No videos or images were found there")); return
         self._batch_folders = dict(paths) if isinstance(paths, dict) else {}
         self._batch_jobs = jobs
-        self.combo_fmt.setVisible(True)
+        self.combo_fmt.setVisible(True); self.dest_row.setVisible(True)
         self.quality_control.setVisible(True)
         self._batch_job_settings = {}
         self._input_path = self._batch_jobs[0]
@@ -5083,8 +5143,14 @@ class AlphaCutWindow(QMainWindow):
         if wanted and self.combo_fmt.findData(wanted) >= 0:
             self.combo_fmt.setCurrentIndex(self.combo_fmt.findData(wanted))
 
+    def _destination_picked(self, index):
+        if self.combo_dest.currentData():
+            self.combo_fmt.setCurrentIndex(self.combo_fmt.findData(self.combo_dest.currentData()))
+
     def _format_changed(self, index):
         self._wanted_format = None
+        if self.combo_dest.currentData() != self._current_format():
+            self.combo_dest.setCurrentIndex(0)
         self._update_estimate()
         self._refresh_batch_settings_display()
 
@@ -5918,6 +5984,11 @@ def run_pipe(args):
 # ENTRY POINT
 # ═══════════════════════════════════════════════════════════════════════════════
 def build_parser():
+    def destination_format(name):
+        if name not in DESTINATIONS:
+            raise argparse.ArgumentTypeError(f"unknown program '{name}' (choose from {', '.join(DESTINATIONS)})")
+        return DESTINATIONS[name][1]
+
     parser = argparse.ArgumentParser(
         prog='AlphaCut', description='AI Video Background Removal',
         epilog='Run without arguments for GUI mode.')
@@ -5929,6 +6000,8 @@ def build_parser():
     parser.add_argument('--output', '-o', help='Output file, or output folder when the input is a folder')
     parser.add_argument('--model', '-m', default='u2net_human_seg', help='Model name (partial match)')
     parser.add_argument('--format', '-f', default='mp4', choices=list(ALL_OUTPUT_FORMAT_VALUES), help='Output format')
+    parser.add_argument('--for', dest='format', type=destination_format, default=argparse.SUPPRESS, metavar='PROGRAM',
+                        help='Pick the format for a program instead: ' + ', '.join(DESTINATIONS))
     parser.add_argument('--quality', '-q', type=int, default=70, help='Output quality 0-100 (0=smallest, 100=best)')
     parser.add_argument('--max-res', type=int, default=0, help='Max resolution (0=original)')
     parser.add_argument('--edge', type=int, default=0, help='Edge softness (0-100)')

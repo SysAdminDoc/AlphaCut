@@ -12,6 +12,22 @@ The mask toolbar includes a region selector and paint brushes for keeping or rem
 
 Images export as PNG. Transparent PNG, ProRes 4444 and WebM VP9 are useful when the next editor supports alpha. H.264 and HEVC don't preserve transparency in this workflow; choose a solid/image background, green screen or a separate foreground/alpha pair instead. Check a short clip in the editor where you'll use it.
 
+### Pick a format by program
+
+If you know where the video is going, choose the program under **For use in** (or `--for`) and AlphaCut picks the format.
+
+| Program | Format | `--for` |
+|---|---|---|
+| Premiere Pro, After Effects | ProRes 4444 | `premiere`, `after-effects` |
+| DaVinci Resolve, Final Cut Pro | ProRes 4444 | `resolve`, `final-cut` |
+| CapCut | Green screen | `capcut` |
+| OBS Studio | WebM VP9 | `obs` |
+| Web page | WebM VP9 | `web` |
+
+Reports about transparent video in CapCut disagree, so you get a green screen for its chroma key tool. Transparent WebM plays in Chrome, Edge and Firefox. Safari plays the file but shows a solid background.
+
+After a transparent export (ProRes, WebM, animated WebP or GIF), AlphaCut reads a frame back from the finished file and looks for its clear parts. The log says what it found. If the transparency got lost, the job ends with an error and keeps both the file and the finished masks, so another format doesn't have to start over.
+
 For video, Preview samples the scrub position. **10s Preview** renders a short segment. Benchmark estimates duration from sample frames; it isn't a guaranteed finish time. Frame skipping reuses masks and can lose moving edges. Temporal smoothing can help consistency, but it doesn't turn a per-frame model into a temporal matting model.
 
 Batch jobs run sequentially and allow per-job model/format overrides. Presets save settings; the recent-files list keeps up to 20 paths. Output naming supports `{name}`, `{model}`, `{format}` and `{date}`.
@@ -109,6 +125,7 @@ JSON mode writes line-delimited events. Successful inputs emit `done`; a success
 | `-o`, `--output` | Auto-named | Output file, or output folder when the input is a folder |
 | `-m`, `--model` | `u2net_human_seg` | Exact model name, or a unique partial match |
 | `-f`, `--format` | `mp4` | mp4, hevc, av1, prores, webm, webp_anim, gif_anim, png_seq, greenscreen, matte, fg_alpha, mp4_nvenc, hevc_nvenc, av1_nvenc, mp4_qsv, hevc_qsv |
+| `--for` | None | Pick the format for a program instead: premiere, after-effects, resolve, final-cut, capcut, obs, web |
 | `--gpu-device` | -1 (auto) | GPU device index for inference |
 | `--allow-large-animation` | None | Override animated WebP/GIF RAM safety refusal |
 | `--max-res` | 0 (original) | Max resolution |
@@ -151,6 +168,7 @@ U2Net references: [upstream project](https://github.com/xuebinqin/U-2-Net) and t
 ## Limits and troubleshooting
 
 - **Soft or missing edges:** inspect the mask, try another model and use the paint tools. Fine hair, motion blur and low-contrast backgrounds can need manual work.
+- **Frames where the subject has left:** the U2Net, Silueta and ISNet general models give an empty mask when they find almost nothing, so no faint ghosts are left. The anime model answers just as weakly when somebody is there, so it still stretches whatever it finds.
 - **The old background shows in hair and soft edges:** turn on **Clean edge colors** (`--clean-edges`). It works out what color each soft pixel would have without the background behind it. The mask and the solid parts of the picture don't change. On test pictures with known colors it took away about a quarter of the error, so it helps but won't rescue a poor mask. It adds roughly a quarter of a second per 1080p frame.
 - Video exports require FFmpeg. Graphics card encoders (NVIDIA H.264, H.265 and AV1, Intel H.264 and H.265) appear only after a one-frame trial works on your PC. If one fails during a job, AlphaCut finishes with the matching software encoder and says so in the log.
 - **FFmpeg notice:** AlphaCut checks your FFmpeg's version against the fixes on [FFmpeg's security page](https://ffmpeg.org/security.html). An older release gets one notice you can dismiss, and `--runtime-info` lists it too. Development builds and packages from a Linux distribution aren't judged, because their version number doesn't show what has been fixed.

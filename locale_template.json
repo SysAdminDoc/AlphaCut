@@ -235,5 +235,9 @@
   "label.frame_rate": "Frames per second:",
   "toast.no_media": "No videos or images were found there",
   "chk.clean_edges": "Clean edge colors",
-  "tip.clean_edges": "Takes the old background's color out of hair and other soft edges"
+  "tip.clean_edges": "Takes the old background's color out of hair and other soft edges",
+  "label.destination": "For use in",
+  "combo.any_destination": "Any program",
+  "destination.web": "Web page",
+  "tip.destination": "Picks the format this program opens with the background gone"
 }

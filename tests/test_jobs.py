@@ -219,6 +219,37 @@ def test_odd_sized_video_exports(engine, tmp_path, fmt, size):
     assert min(raw) > 225, 'the added edge repeats the picture instead of a black line'
 
 
+@pytest.mark.parametrize('fmt,name', [('prores', 'out.mov'), ('webm', 'out.webm'), ('webp_anim', 'out.webp'), ('gif_anim', 'out.gif')])
+def test_transparency_is_read_back_from_the_finished_file(engine, tmp_path, fmt, name):
+    # The left third stays black, so it ends up clear. The first five frames are white and have nothing to check.
+    source = tmp_path / 'odd.mkv'
+    subprocess.run([AlphaCut.find_ffmpeg(), '-v', 'error', '-f', 'lavfi', '-i',
+                    'color=white:s=33x21:r=5:d=2,drawbox=w=11:color=black:t=fill:enable=gte(t\\,1)',
+                    '-c:v', 'ffv1', '-pix_fmt', 'bgr0', str(source)], check=True)
+    job = Job(source, tmp_path / name, fmt)
+    assert job.finished and job.said('Transparency checked') and job.worker._clear_frame == 5
+
+
+def test_lost_transparency_is_reported(engine, clip, tmp_path, monkeypatch):
+    encode = AlphaCut.ProcessingWorker._encode
+
+    def solid(self, ffmpeg, *rest):
+        out = encode(self, ffmpeg, *rest)
+        subprocess.run([ffmpeg, '-y', '-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=32x32:r=5:d=2',
+                        '-c:v', 'prores_ks', '-pix_fmt', 'yuv422p10le', out], check=True)
+        return out
+
+    monkeypatch.setattr(AlphaCut.ProcessingWorker, '_encode', solid)
+    job = Job(clip, tmp_path / 'out.mov', 'prores')
+    assert job.finished == [] and 'its background is solid' in job.errors[0]
+    assert (tmp_path / 'out.mov').is_file() and _work_folder()
+
+
+def test_unreadable_export_is_not_called_solid(tmp_path):
+    for name in ('missing.mov', 'missing.webm', 'missing.gif'):
+        assert AlphaCut.transparency_survived(AlphaCut.find_ffmpeg() or 'ffmpeg', str(tmp_path / name), 0, (8, 8)) is None
+
+
 def test_av1_uses_the_encoder_this_ffmpeg_has(monkeypatch):
     for has, encoder in ((True, 'libsvtav1'), (False, 'libaom-av1')):
         monkeypatch.setattr(AlphaCut, '_ffmpeg_has', lambda *a, has=has: has)
