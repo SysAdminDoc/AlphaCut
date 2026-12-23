@@ -289,7 +289,7 @@ _bootstrap()
 import math
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageOps
-from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation
+from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation, uniform_filter
 import onnxruntime as ort
 _HAS_QT = False
 try:
@@ -1127,6 +1127,7 @@ def _watch_preset_to_cli_options(preset):
     bool_keys = {
         'invert': 'invert',
         'invert_mask': 'invert',
+        'clean_edges': 'clean_edges',
         'allow_large_animation': 'allow_large_animation',
         'chroma_key': 'chroma_key',
         'overwrite': 'overwrite',
@@ -1202,6 +1203,7 @@ def _watch_build_cli_args(args, input_path, output_dir, preset_options):
         spill=options.get('spill', args.spill),
         spill_color=options.get('spill_color', args.spill_color),
         shadow=options.get('shadow', args.shadow),
+        clean_edges=options.get('clean_edges', args.clean_edges),
         bg_color=options.get('bg_color', args.bg_color),
         bg_image=options.get('bg_image', args.bg_image),
         no_audio=not bool(audio),
@@ -1548,12 +1550,14 @@ class AlphaCutEngine:
 
     @classmethod
     def render(cls, img, mask, shadow=0, invert=False, spill=0, spill_color='green',
-               bg_color=None, bg_image=None, flatten=None):
+               bg_color=None, bg_image=None, flatten=None, clean_edges=False, chroma=None):
         """Composite one frame. Returns the RGBA result and the final mask.
 
         Every entry point uses this, so the same settings give the same pixels.
         *flatten* is the color behind the subject when the format has no alpha
         and no background was chosen."""
+        if clean_edges:
+            img = cls.clean_edges(img, cls.invert_mask(mask) if invert else mask, chroma and chroma['key'])
         if shadow > 0:
             mask = cls.preserve_shadows(img, mask, shadow)
         if invert:
@@ -1567,6 +1571,52 @@ class AlphaCutEngine:
         if bg_color is None and bg_image is None:
             bg_color = flatten
         return cls.composite_on_background(result, bg_color=bg_color, bg_image=bg_image), mask
+
+    @staticmethod
+    def clean_edges(img, mask, screen=None):
+        """Take the old background's color out of soft edges, such as hair. Solid areas and the mask stay as they are.
+
+        This is blur fusion by Marco Forte ("Approximate Fast Foreground Colour Estimation", ICIP 2021). The subject's
+        and the background's nearby colors are averaged, and each soft pixel is solved against them, first with a wide
+        and then with a narrow window. They run on smaller copies, which is quicker and measured just as accurate.
+        *screen* is the background's color when it's known."""
+        rgb = np.array(img.convert('RGB'), dtype=np.float32)
+        alpha = np.asarray(mask.convert('L'), dtype=np.float32) / 255.0
+        soft = (alpha > 0) & (alpha < 1)
+        if not soft.any():
+            return img
+        rows, cols = np.nonzero(soft.any(1))[0], np.nonzero(soft.any(0))[0]
+        box = np.s_[max(0, rows[0] - 48):rows[-1] + 49, max(0, cols[0] - 48):cols[-1] + 49]
+        part, a, soft = rgb[box], alpha[box][..., None], soft[box]
+
+        def shrink(x, by):
+            x = np.pad(x, ((0, -x.shape[0] % by), (0, -x.shape[1] % by), (0, 0)), mode='edge')
+            return x.reshape(x.shape[0] // by, by, x.shape[1] // by, by, x.shape[2]).mean((1, 3))
+
+        def grow(x, by, shape):
+            size = x.shape[1] * by, x.shape[0] * by
+            return np.dstack([np.asarray(Image.fromarray(x[..., c]).resize(size, Image.Resampling.BILINEAR))
+                              for c in range(3)])[:shape[0], :shape[1]]
+
+        def nearby(color, weight, by, window):
+            total = uniform_filter(shrink(np.dstack([color * weight, weight]), by), (window, window, 1), mode='nearest')
+            return grow(total[..., :3] / (total[..., 3:] + 1e-4), by, weight.shape)
+
+        def solve(color, a, front, back):
+            return np.clip(front + a * (color - a * front - (1 - a) * back), 0, 255)
+
+        if screen is not None:
+            front, back = nearby(part, a, 4, 7)[soft], np.float32(screen)
+        else:
+            half, ha = shrink(part, 2), shrink(a, 2)
+            front, back = nearby(half, ha, 4, 11), nearby(half, 1 - ha, 4, 11)
+            half = solve(half, ha, front, back)
+            front, back = (grow(nearby(*side, 1, 3), 2, soft.shape)[soft] for side in ((half, ha), (back, 1 - ha)))
+        part[soft] = solve(part[soft], a[soft], front, back) + 0.5
+        cleaned = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), 'RGB')
+        if 'A' in img.getbands():
+            cleaned.putalpha(img.getchannel('A'))
+        return cleaned
 
     @staticmethod
     def invert_mask(mask):
@@ -2359,7 +2409,7 @@ class ProcessingWorker(QThread):
     def __init__(self, input_path, output_path, model_key, output_format, max_res,
                  edge_softness=0, mask_shift=0, temporal_smooth=0, keep_audio=True,
                  frame_skip=1, invert_mask=False, spill_strength=0, spill_color='green',
-                 shadow_strength=0, bg_color=None, bg_image_path=None,
+                 shadow_strength=0, clean_edges=False, bg_color=None, bg_image_path=None,
                  quality=70, roi=None, mask_edits=None, gpu_device=-1,
                  limit_seconds=None, allow_large_animation=False, chroma=None):
         super().__init__()
@@ -2369,7 +2419,7 @@ class ProcessingWorker(QThread):
         self.mask_shift = mask_shift; self.temporal_smooth = temporal_smooth
         self.keep_audio = keep_audio; self.frame_skip = max(1, frame_skip)
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
-        self.spill_color = spill_color; self.shadow_strength = shadow_strength
+        self.spill_color = spill_color; self.shadow_strength = shadow_strength; self.clean_edges = clean_edges
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.quality = max(0, min(100, quality))
         self.roi = roi
@@ -2515,7 +2565,7 @@ class ProcessingWorker(QThread):
         flatten = FLATTEN_COLORS.get(normalize_encoder_format(self.output_format))
         result, final_mask = AlphaCutEngine.render(
             img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
-            self.spill_color, self.bg_color, self._bg_image, flatten)
+            self.spill_color, self.bg_color, self._bg_image, flatten, self.clean_edges, self.chroma)
         return final_mask.convert('RGB') if self.output_format == 'matte' else result
 
     def _make_masks(self, ffmpeg, masks_dir, info):
@@ -2787,7 +2837,7 @@ class BatchWorker(QThread):
                     invert_mask=job.get('invert_mask', False),
                     spill_strength=job.get('spill_strength', 0),
                     spill_color=job.get('spill_color', 'green'),
-                    shadow_strength=job.get('shadow_strength', 0),
+                    shadow_strength=job.get('shadow_strength', 0), clean_edges=job.get('clean_edges', False),
                     bg_color=job.get('bg_color'),
                     bg_image_path=job.get('bg_image_path'),
                     roi=job.get('roi'),
@@ -2801,7 +2851,7 @@ class BatchWorker(QThread):
                     invert_mask=job.get('invert_mask', False),
                     spill_strength=job.get('spill_strength', 0),
                     spill_color=job.get('spill_color', 'green'),
-                    shadow_strength=job.get('shadow_strength', 0),
+                    shadow_strength=job.get('shadow_strength', 0), clean_edges=job.get('clean_edges', False),
                     bg_color=job.get('bg_color'),
                     bg_image_path=job.get('bg_image_path'),
                     quality=job.get('quality', 70),
@@ -2903,7 +2953,7 @@ class PreviewFrameWorker(QThread):
 
     def __init__(self, input_path, model_key, max_res, edge_softness=0, mask_shift=0, seek_pct=0.1,
                  invert_mask=False, spill_strength=0, spill_color='green',
-                 shadow_strength=0, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
+                 shadow_strength=0, clean_edges=False, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
                  gpu_device=-1, chroma=None):
         super().__init__()
         self.chroma = chroma
@@ -2911,7 +2961,7 @@ class PreviewFrameWorker(QThread):
         self.max_res = max_res; self.edge_softness = edge_softness
         self.mask_shift = mask_shift; self.seek_pct = seek_pct
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
-        self.spill_color = spill_color; self.shadow_strength = shadow_strength
+        self.spill_color = spill_color; self.shadow_strength = shadow_strength; self.clean_edges = clean_edges
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.roi = roi
         self.mask_edits = mask_edits or []
@@ -2956,7 +3006,7 @@ class PreviewFrameWorker(QThread):
             bg_image = open_background(self.bg_image_path)
             result, current_mask = AlphaCutEngine.render(
                 img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
-                self.spill_color, self.bg_color, bg_image)
+                self.spill_color, self.bg_color, bg_image, clean_edges=self.clean_edges, chroma=self.chroma)
 
             mask_metrics = inspect_mask_quality(current_mask)
             mask_bw, mask_gray, mask_overlay = build_mask_preview_qimages(img, current_mask)
@@ -2982,7 +3032,7 @@ class ImageProcessWorker(QThread):
 
     def __init__(self, input_path, output_path, model_key, max_res=0,
                  edge_softness=0, mask_shift=0, invert_mask=False,
-                 spill_strength=0, spill_color='green', shadow_strength=0,
+                 spill_strength=0, spill_color='green', shadow_strength=0, clean_edges=False,
                  bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
                  gpu_device=-1):
         super().__init__()
@@ -2990,7 +3040,7 @@ class ImageProcessWorker(QThread):
         self.model_key = model_key; self.max_res = max_res
         self.edge_softness = edge_softness; self.mask_shift = mask_shift
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
-        self.spill_color = spill_color; self.shadow_strength = shadow_strength
+        self.spill_color = spill_color; self.shadow_strength = shadow_strength; self.clean_edges = clean_edges
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.roi = roi; self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
@@ -3030,7 +3080,7 @@ class ImageProcessWorker(QThread):
             self.progress.emit(70)
             result, _ = AlphaCutEngine.render(
                 img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
-                self.spill_color, self.bg_color, bg_image)
+                self.spill_color, self.bg_color, bg_image, clean_edges=self.clean_edges)
             self.status.emit("Saving...")
             self.progress.emit(90)
             if self._cancelled:
@@ -3062,14 +3112,14 @@ class BenchmarkWorker(QThread):
 
     def __init__(self, input_path, model_key, max_res, edge_softness=0, mask_shift=0,
                  invert_mask=False, spill_strength=0, spill_color='green',
-                 shadow_strength=0, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
+                 shadow_strength=0, clean_edges=False, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
                  gpu_device=-1):
         super().__init__()
         self.input_path = input_path; self.model_key = model_key
         self.max_res = max_res; self.edge_softness = edge_softness
         self.mask_shift = mask_shift
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
-        self.spill_color = spill_color; self.shadow_strength = shadow_strength
+        self.spill_color = spill_color; self.shadow_strength = shadow_strength; self.clean_edges = clean_edges
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.roi = roi
         self.mask_edits = mask_edits or []
@@ -3121,7 +3171,7 @@ class BenchmarkWorker(QThread):
                     mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
                 AlphaCutEngine.render(
                     img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
-                    self.spill_color, self.bg_color, bg_image)
+                    self.spill_color, self.bg_color, bg_image, clean_edges=self.clean_edges)
             elapsed = time.time() - t0
 
             fps = len(frames) / max(elapsed, 0.001)
@@ -3154,7 +3204,7 @@ class QuickPreviewWorker(QThread):
     def __init__(self, input_path, output_path, model_key, output_format, max_res,
                  edge_softness=0, mask_shift=0, temporal_smooth=0, keep_audio=False,
                  frame_skip=1, invert_mask=False, spill_strength=0, spill_color='green',
-                 shadow_strength=0, bg_color=None, bg_image_path=None, quality=70,
+                 shadow_strength=0, clean_edges=False, bg_color=None, bg_image_path=None, quality=70,
                  roi=None, mask_edits=None, gpu_device=-1, duration=10, chroma=None):
         super().__init__()
         self.input_path = input_path; self.output_path = output_path
@@ -3163,7 +3213,7 @@ class QuickPreviewWorker(QThread):
         self.mask_shift = mask_shift; self.temporal_smooth = temporal_smooth
         self.keep_audio = keep_audio; self.frame_skip = frame_skip
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
-        self.spill_color = spill_color; self.shadow_strength = shadow_strength
+        self.spill_color = spill_color; self.shadow_strength = shadow_strength; self.clean_edges = clean_edges
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.quality = quality; self.roi = roi; self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
@@ -3188,7 +3238,7 @@ class QuickPreviewWorker(QThread):
                 temporal_smooth=self.temporal_smooth, keep_audio=self.keep_audio,
                 frame_skip=self.frame_skip, invert_mask=self.invert_mask,
                 spill_strength=self.spill_strength, spill_color=self.spill_color,
-                shadow_strength=self.shadow_strength, bg_color=self.bg_color,
+                shadow_strength=self.shadow_strength, clean_edges=self.clean_edges, bg_color=self.bg_color,
                 bg_image_path=self.bg_image_path, quality=self.quality,
                 roi=self.roi, mask_edits=self.mask_edits, gpu_device=self.gpu_device, limit_seconds=self.duration, chroma=self.chroma)
             self._worker = worker
@@ -4249,6 +4299,10 @@ class AlphaCutWindow(QMainWindow):
 
         self.chk_invert = QCheckBox(_tr("chk.invert_mask", "Invert mask (remove subject)")); cl.addWidget(self.chk_invert)
 
+        self.chk_clean = QCheckBox(_tr("chk.clean_edges", "Clean edge colors"))
+        self.chk_clean.setToolTip(_tr("tip.clean_edges", "Takes the old background's color out of hair and other soft edges"))
+        cl.addWidget(self.chk_clean)
+
         w5, self.sl_spill, _ = make_slider(_tr("label.spill_suppress", "Spill Suppress"), 0, 100, 0, "%"); cl.addWidget(w5)
         spill_row = QHBoxLayout(); spill_row.addWidget(QLabel(_tr("label.spill_color", "Spill Color")))
         self.combo_spill = QComboBox()
@@ -4436,6 +4490,7 @@ class AlphaCutWindow(QMainWindow):
         self.preview.setAccessibleName("Preview display")
         self.chk_audio.setAccessibleName("Keep original audio")
         self.chk_invert.setAccessibleName("Invert mask")
+        self.chk_clean.setAccessibleName("Clean edge colors")
         self.chk_use_chroma.setAccessibleName("Use chroma-key")
         self.lbl_edit_summary.setAccessibleName("Mask edit summary")
         self.lbl_mask_quality.setAccessibleName("Mask quality summary")
@@ -4483,7 +4538,7 @@ class AlphaCutWindow(QMainWindow):
             self.spin_res, self.spin_gpu, self.chk_audio,
             self.combo_naming, self.combo_presets, self.btn_save_preset,
             self.sl_edge, self.sl_shift, self.sl_temporal, self.sl_frame_skip,
-            self.chk_invert, self.sl_spill, self.combo_spill, self.sl_shadow,
+            self.chk_invert, self.chk_clean, self.sl_spill, self.combo_spill, self.sl_shadow,
             self.combo_bg, self.chk_use_chroma, self.btn_preview,
             self.btn_quick_preview, self.btn_benchmark, self.btn_start,
             self.btn_cancel, self.combo_preview_view, self.sl_scrub,
@@ -4555,7 +4610,7 @@ class AlphaCutWindow(QMainWindow):
             self._input_path, model_key, self.spin_res.value(),
             edge_softness=self.sl_edge.value(), mask_shift=self.sl_shift.value(),
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
-            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
+            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'], clean_edges=comp['clean_edges'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value())
         self._benchmark_worker.status.connect(lambda s: self.lbl_status.setText(s))
@@ -4682,6 +4737,7 @@ class AlphaCutWindow(QMainWindow):
             'spill_strength': self.sl_spill.value(),
             'spill_color': self.combo_spill.currentData() or 'green',
             'shadow_strength': self.sl_shadow.value(),
+            'clean_edges': self.chk_clean.isChecked(),
             'bg_color': bg_color,
             'bg_image_path': bg_image_path,
         }
@@ -4722,7 +4778,7 @@ class AlphaCutWindow(QMainWindow):
             'keep_audio': self.chk_audio.isChecked(), 'frame_skip': self.sl_frame_skip.value(),
             'gpu_device': self.spin_gpu.value(), 'invert_mask': self.chk_invert.isChecked(),
             'spill_strength': self.sl_spill.value(), 'spill_color': comp['spill_color'],
-            'shadow_strength': self.sl_shadow.value(), 'quality': self.sl_quality.value(),
+            'shadow_strength': self.sl_shadow.value(), 'clean_edges': self.chk_clean.isChecked(), 'quality': self.sl_quality.value(),
             'background': list(BG_COLORS)[self.combo_bg.currentIndex()],
             'bg_color': comp['bg_color'], 'bg_image_path': comp['bg_image_path'],
         }
@@ -4749,6 +4805,7 @@ class AlphaCutWindow(QMainWindow):
                 pass
         if 'keep_audio' in saved: self.chk_audio.setChecked(bool(saved['keep_audio']))
         if 'invert_mask' in saved: self.chk_invert.setChecked(bool(saved['invert_mask']))
+        if 'clean_edges' in saved: self.chk_clean.setChecked(bool(saved['clean_edges']))
         if saved.get('background') in BG_COLORS:
             self._restore_background(saved['background'], saved.get('bg_color'), saved.get('bg_image_path'))
 
@@ -5071,7 +5128,7 @@ class AlphaCutWindow(QMainWindow):
             edge_softness=self.sl_edge.value(), mask_shift=self.sl_shift.value(),
             seek_pct=self.sl_scrub.value() / 100.0,
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
-            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
+            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'], clean_edges=comp['clean_edges'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(), chroma=self._active_chroma())
         self._preview_worker.status.connect(lambda s: self.lbl_status.setText(s))
@@ -5132,7 +5189,7 @@ class AlphaCutWindow(QMainWindow):
             temporal_smooth=self.sl_temporal.value(), keep_audio=False,
             frame_skip=self.sl_frame_skip.value(), invert_mask=comp['invert_mask'],
             spill_strength=comp['spill_strength'], spill_color=comp['spill_color'],
-            shadow_strength=comp['shadow_strength'], bg_color=comp['bg_color'],
+            shadow_strength=comp['shadow_strength'], clean_edges=comp['clean_edges'], bg_color=comp['bg_color'],
             bg_image_path=comp['bg_image_path'], quality=self.sl_quality.value(),
             roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(), duration=10,
             chroma=self._active_chroma() if preview_path == self._input_path else None)
@@ -5250,7 +5307,7 @@ class AlphaCutWindow(QMainWindow):
             temporal_smooth=self.sl_temporal.value(), keep_audio=self.chk_audio.isChecked(),
             frame_skip=self.sl_frame_skip.value(),
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
-            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
+            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'], clean_edges=comp['clean_edges'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             quality=self.sl_quality.value(), roi=roi, mask_edits=mask_edits,
             gpu_device=self.spin_gpu.value(),
@@ -5278,7 +5335,7 @@ class AlphaCutWindow(QMainWindow):
             self._input_path, out, model_key, self.spin_res.value(),
             edge_softness=self.sl_edge.value(), mask_shift=self.sl_shift.value(),
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
-            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
+            spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'], clean_edges=comp['clean_edges'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value())
         self._worker.progress.connect(self.progress_bar.setValue)
@@ -5436,7 +5493,7 @@ def _cli_process_image(inp, out, model_key, args, bg_color, log_fn=print):
         if args.edge > 0 or args.shift != 0:
             mask = engine.refine_mask(mask, args.edge, args.shift, 0)
         result, _ = AlphaCutEngine.render(img, mask, args.shadow, args.invert, args.spill,
-                                          args.spill_color, bg_color, bg_image)
+                                          args.spill_color, bg_color, bg_image, clean_edges=args.clean_edges)
         result.save(out, 'PNG')
         if not os.path.isfile(out):
             return {"ok": False, "output": out, "error": "No output produced."}
@@ -5568,7 +5625,7 @@ def run_cli(args):
 
     settings = {'model': model_key, 'bg_color': bg_color, **{name: getattr(args, name) for name in (
         'format', 'quality', 'max_res', 'edge', 'shift', 'temporal', 'frame_skip', 'invert', 'spill', 'spill_color', 'shadow',
-        'bg_image', 'audio', 'chroma_key')}}
+        'clean_edges', 'bg_image', 'audio', 'chroma_key')}}
     taken = set()
     for inp, (out, record) in jobs.items():
         if not source_exists(inp):
@@ -5629,7 +5686,7 @@ def run_cli(args):
             temporal_smooth=args.temporal, keep_audio=args.audio,
             frame_skip=args.frame_skip, invert_mask=args.invert,
             spill_strength=args.spill, spill_color=args.spill_color,
-            shadow_strength=args.shadow, bg_color=bg_color,
+            shadow_strength=args.shadow, clean_edges=args.clean_edges, bg_color=bg_color,
             bg_image_path=args.bg_image, quality=args.quality,
             gpu_device=args.gpu_device,
             allow_large_animation=args.allow_large_animation, chroma=chroma_result)
@@ -5840,7 +5897,7 @@ def run_pipe(args):
             if args.edge > 0 or args.shift != 0 or args.temporal > 0:
                 mask = engine.refine_mask(mask, args.edge, args.shift, args.temporal)
             result, _ = AlphaCutEngine.render(img, mask, args.shadow, args.invert, args.spill,
-                                              args.spill_color, bg_color, bg_image)
+                                              args.spill_color, bg_color, bg_image, clean_edges=args.clean_edges)
             stdout_bin.write(result.tobytes())
             frame_num += 1
             if frame_num % 30 == 0:
@@ -5883,6 +5940,8 @@ def build_parser():
     parser.add_argument('--spill-color', default='green', choices=['green', 'blue', 'red'],
                         help='Spill color to suppress')
     parser.add_argument('--shadow', type=int, default=0, help='Shadow preservation strength (0-100)')
+    parser.add_argument('--clean-edges', action='store_true',
+                        help="Take the old background's color out of hair and other soft edges")
     parser.add_argument('--bg-color', help='Background color as R,G,B (e.g. 0,255,0)')
     parser.add_argument('--bg-image', help='Background image file path')
     parser.add_argument('--no-audio', action='store_true', help='Strip audio')

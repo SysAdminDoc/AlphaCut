@@ -233,5 +233,7 @@
   "dialog.frames": "Frames",
   "dialog.frame_rate": "Frame Rate",
   "label.frame_rate": "Frames per second:",
-  "toast.no_media": "No videos or images were found there"
+  "toast.no_media": "No videos or images were found there",
+  "chk.clean_edges": "Clean edge colors",
+  "tip.clean_edges": "Takes the old background's color out of hair and other soft edges"
 }

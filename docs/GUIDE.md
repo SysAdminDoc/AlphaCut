@@ -57,6 +57,9 @@ Exact model names avoid ambiguous choices such as `BiRefNet`.
 # Replace the background
 .venv\Scripts\python AlphaCut.py -i video.mp4 -f mp4 --bg-image beach.jpg
 
+# Take the old background's color out of hair and soft edges
+.venv\Scripts\python AlphaCut.py -i portrait.mp4 -f prores --clean-edges
+
 # Reduce green spill and retain estimated ground shadows
 .venv\Scripts\python AlphaCut.py -i greenscreen.mp4 -f prores --spill 60 --shadow 40
 
@@ -114,6 +117,7 @@ JSON mode writes line-delimited events. Successful inputs emit `done`; a success
 | `--temporal` | 0 | Temporal smooth (0-7) |
 | `--frame-skip` | 1 | Process every Nth frame |
 | `--invert` | None | Invert mask |
+| `--clean-edges` | None | Take the old background's color out of hair and other soft edges |
 | `--spill` | 0 | Spill suppression (0-100) |
 | `--spill-color` | green | Spill color: green, blue, red |
 | `--shadow` | 0 | Shadow preservation (0-100) |
@@ -147,6 +151,7 @@ U2Net references: [upstream project](https://github.com/xuebinqin/U-2-Net) and t
 ## Limits and troubleshooting
 
 - **Soft or missing edges:** inspect the mask, try another model and use the paint tools. Fine hair, motion blur and low-contrast backgrounds can need manual work.
+- **The old background shows in hair and soft edges:** turn on **Clean edge colors** (`--clean-edges`). It works out what color each soft pixel would have without the background behind it. The mask and the solid parts of the picture don't change. On test pictures with known colors it took away about a quarter of the error, so it helps but won't rescue a poor mask. It adds roughly a quarter of a second per 1080p frame.
 - Video exports require FFmpeg. Graphics card encoders (NVIDIA H.264, H.265 and AV1, Intel H.264 and H.265) appear only after a one-frame trial works on your PC. If one fails during a job, AlphaCut finishes with the matching software encoder and says so in the log.
 - **FFmpeg notice:** AlphaCut checks your FFmpeg's version against the fixes on [FFmpeg's security page](https://ffmpeg.org/security.html). An older release gets one notice you can dismiss, and `--runtime-info` lists it too. Development builds and packages from a Linux distribution aren't judged, because their version number doesn't show what has been fixed.
 - **HDR video:** PQ and HLG footage, which is what most phones record as HDR, is converted to standard color (BT.709) before anything else happens. The log says so. Very bright highlights come out a little darker than white. This needs an FFmpeg with the `zscale` filter. Without it you get a warning, and the colors will look washed out.

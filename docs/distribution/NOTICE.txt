@@ -29,6 +29,10 @@ bundled. Install FFmpeg separately for video. Models are downloaded on first use
 and have their own license terms; models.json records the declared terms and the
 expected file hashes.
 
+The Clean edge colors option follows blur fusion by Marco Forte, "Approximate Fast
+Foreground Colour Estimation" (ICIP 2021),
+https://doi.org/10.1109/icip42928.2021.9506164. The code was written for AlphaCut.
+
 The Windows executable and installer are unsigned. A SHA-256 checksum verifies
 file identity but is not a trusted publisher signature.
 

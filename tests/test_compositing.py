@@ -70,15 +70,56 @@ def test_formats_without_alpha_flatten_on_black():
     assert result.getpixel((0, 0)) == (100, 75, 50, 255)
 
 
+def _portrait(background):
+    """A shaded subject with a soft outline and strands over *background*. Returns the photo, its mask and the true colors."""
+    from PIL import ImageDraw, ImageFilter
+    y, x = np.mgrid[0:120, 0:160].astype(np.float32)
+    truth = np.dstack([150 + 60 * np.sin(x / 25), 90 + 50 * np.cos(y / 30), 60 + x / 4])
+    mask = Image.new('L', (160, 120), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.ellipse((50, 40, 110, 140), fill=255)
+    for i in range(12):
+        draw.line((80, 60, 40 + i * 7, 12), fill=200, width=2)
+    mask = mask.filter(ImageFilter.GaussianBlur(2))
+    a = np.asarray(mask, np.float32)[..., None] / 255
+    behind = np.zeros_like(truth) + np.float32(background) + (0 if len(set(background)) > 1 else y[..., None] / 3)
+    return Image.fromarray(np.round(truth * a + behind * (1 - a)).astype(np.uint8)), mask, truth
+
+
+@pytest.mark.parametrize('background,key', [((20, 60, 200), None), ((40, 40, 40), None), ((30, 200, 50), (30, 200, 50))])
+@pytest.mark.parametrize('invert', [False, True])
+def test_cleaned_edges_are_closer_to_the_true_color(background, key, invert):
+    img, mask, truth = _portrait(background)
+    chroma = key and {'color': 'green', 'key': key}
+    given = AlphaCutEngine.invert_mask(mask) if invert else mask
+    plain, _ = AlphaCutEngine.render(img, given, invert=invert)
+    clean, _ = AlphaCutEngine.render(img, given, invert=invert, clean_edges=True, chroma=chroma)
+    plain, clean, alpha = np.asarray(plain, np.float32), np.asarray(clean, np.float32), np.asarray(mask)
+    assert (clean[..., 3] == plain[..., 3]).all() and (clean[alpha == 255] == plain[alpha == 255]).all()
+    soft = (alpha > 25) & (alpha < 230)
+    before, after = (np.abs(x[..., :3] - truth)[soft].mean() for x in (plain, clean))
+    assert after < before * 0.6, f'{before:.1f} -> {after:.1f}'
+
+
+def test_edge_cleaning_leaves_pictures_without_soft_edges_alone():
+    img = Image.new('RGBA', (31, 17), (*COLOR, 90))
+    for value in (0, 255):
+        assert AlphaCutEngine.clean_edges(img, Image.new('L', img.size, value)).tobytes() == img.tobytes()
+    corner = Image.new('L', img.size, 255)
+    corner.putpixel((0, 0), 100)
+    assert AlphaCutEngine.clean_edges(img, corner).getchannel('A').getextrema() == (90, 90)
+
+
 def test_window_command_line_and_pipe_give_the_same_pixels(soft, tmp_path, monkeypatch):
     rng = np.random.default_rng(7)
     source = tmp_path / 'in.png'
     Image.fromarray(rng.integers(0, 256, (16, 16, 3), dtype=np.uint8)).save(source)
-    options = dict(shadow_strength=60, invert_mask=True, spill_strength=40)
+    options = dict(shadow_strength=60, invert_mask=True, spill_strength=40, clean_edges=True)
+    flags = ('--shadow', '60', '--invert', '--spill', '40', '--clean-edges')
 
     AlphaCut.ImageProcessWorker(str(source), str(tmp_path / 'gui.png'), 'any', **options).run()
     AlphaCut._cli_process_image(str(source), str(tmp_path / 'cli.png'), 'any',
-                                _args(source, tmp_path / 'cli.png', '--shadow', '60', '--invert', '--spill', '40'),
+                                _args(source, tmp_path / 'cli.png', *flags),
                                 None, log_fn=lambda *_: None)
 
     raw = Image.open(source).tobytes()
@@ -97,7 +138,7 @@ def test_window_command_line_and_pipe_give_the_same_pixels(soft, tmp_path, monke
     monkeypatch.setattr(AlphaCut, 'get_video_info', lambda p: {'width': 16, 'height': 16, 'fps': 1.0})
     monkeypatch.setattr(AlphaCut, '_open_pipe_decoder', lambda cmd: Decoder())
     monkeypatch.setattr(sys, 'stdout', Out())
-    AlphaCut.run_pipe(_args(source, 'unused', '--shadow', '60', '--invert', '--spill', '40', '--pipe'))
+    AlphaCut.run_pipe(_args(source, 'unused', *flags, '--pipe'))
     piped = Out.buffer.getvalue()
 
     gui = Image.open(tmp_path / 'gui.png')
