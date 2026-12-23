@@ -144,11 +144,11 @@
   },
   {
     "name": "pillow",
-    "version": "12.3.0",
+    "version": "13.0.0",
     "files": [
       {
-        "path": "licenses/pillow/pillow-12.3.0.dist-info/licenses/LICENSE",
-        "sha256": "4f7866a74802c6326f81faff59a56546b6aec2b10b91973e0e9308de95e79857"
+        "path": "licenses/pillow/pillow-13.0.0.dist-info/licenses/LICENSE",
+        "sha256": "988ffe8ab3480b0f4e9a0ab2702bffd73d9fb6b47198043fb3ba101a62fac236"
       }
     ]
   },

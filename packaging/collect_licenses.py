@@ -46,7 +46,7 @@ def main():
     python_license = OUT / 'licenses/Python/LICENSE.txt'
     python_license.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(Path(sys.base_prefix) / 'LICENSE.txt', python_license)
-    (OUT / 'runtime-components.json').write_text(json.dumps(packages, indent=2) + '\n', encoding='utf-8')
+    (OUT / 'runtime-components.json').write_text(json.dumps(packages, indent=2) + '\n', encoding='utf-8', newline='\n')
     print(json.dumps({'components': len(packages), 'licenseFiles': sum(len(item['files']) for item in packages) + 1}))
 
 

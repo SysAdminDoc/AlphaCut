@@ -1,5 +1,5 @@
 # Headless Windows DirectML profile.
-Pillow==12.3.0
+Pillow==13.0.0
 numpy==2.5.3
 scipy==1.18.1
 onnxruntime-directml>=1.19.0
