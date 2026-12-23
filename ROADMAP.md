@@ -13,13 +13,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
 
 ### P1
 
-- [ ] P1 — Make the CUDA profile use the GPU (extends "Verify CUDA, DirectML and CoreML")
-  - Why: people who follow the guide get CPU speed with no warning.
-  - Evidence: reproduced. The profile installs onnxruntime-gpu 1.32.0 for CUDA 13 while the code looks for CUDA 12 names. With the matching libraries and `preload_dlls()`, CUDA ran. rembg #632 and #668 are the same complaint.
-  - Touches: requirements-cuda.txt, requirements-cli-cuda.txt, AlphaCut.py (`_cuda_runtime_available`, `_runtime_diagnostics`), docs/GUIDE.md, tests
-  - Acceptance: WHEN the CUDA profile is installed fresh on a supported NVIDIA PC, `--runtime-info` and a real job SHALL both report CUDA. WHEN a requested provider can't start, the system SHALL name the reason. JSON and pipe output SHALL stay clean.
-  - Complexity: M
-
 - [ ] P1 — Build the Docker images on Python 3.12 or newer (extends "Exercise Docker and non-Windows source installation")
   - Why: the pinned NumPy can't install on the Python the images use.
   - Evidence: NumPy 2.5.3 metadata requires Python 3.12 or newer. The images use 3.11 and 3.10. The build itself wasn't run.
