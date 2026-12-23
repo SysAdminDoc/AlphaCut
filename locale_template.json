@@ -52,7 +52,6 @@
   "btn.start": "Start Processing",
   "btn.start_batch": "Start Batch ({count})",
   "btn.undo": "Undo",
-  "chk.fp16": "FP16 inference (GPU)",
   "chk.invert_mask": "Invert mask (remove subject)",
   "chk.keep_audio": "Keep original audio",
   "chk.use_chroma": "Use chroma-key (faster, better edges)",
@@ -204,7 +203,6 @@
   "table.settings": "Settings",
   "table.size": "Size",
   "table.status": "Status",
-  "tip.fp16": "Use half precision when supported. Compare output quality on your hardware.",
   "tip.image_batch_png": "Image batch jobs export transparent PNG files.",
   "toast.batch_complete": "Batch complete: {completed}/{total}",
   "toast.batch_done": "Batch done: {completed}/{total} files",
@@ -222,5 +220,10 @@
   "toast.preview_clip_ready": "Preview clip ready",
   "toast.preview_ready": "Preview ready: drag to compare",
   "tray.processing": "{app}: Processing...",
-  "tray.progress": "{app}: {pct}%"
+  "tray.progress": "{app}: {pct}%",
+  "menu.auto_update": "Check for Updates at Startup",
+  "toast.ffmpeg_missing": "Video needs FFmpeg, and it isn't installed. The log has the link.",
+  "btn.dismiss": "Dismiss",
+  "notice.ffmpeg_flawed": "FFmpeg {version} has known security flaws. Update it before you open videos from people you don't know.",
+  "notice.ffmpeg_link": "Get FFmpeg"
 }

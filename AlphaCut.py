@@ -28,21 +28,38 @@ _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 
 # CRASH HANDLER
 # ═══════════════════════════════════════════════════════════════════════════════
 def _exception_handler(exc_type, exc_value, exc_tb):
+    if issubclass(exc_type, KeyboardInterrupt):
+        os._exit(130)
     msg = ''.join(traceback.format_exception(exc_type, exc_value, exc_tb))
-    crash_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'alphacut_crash.log')
+    # Not beside the program: an installed copy can't write there, and the one-file build's folder is deleted on exit.
+    crash_file = os.path.join(os.path.expanduser('~'), '.alphacut', 'crash.log')
     try:
-        with open(crash_file, 'w') as f:
-            f.write(msg)
-    except Exception:
-        pass
-    if sys.platform == 'win32':
+        os.makedirs(os.path.dirname(crash_file), exist_ok=True)
+        with open(crash_file, 'w', encoding='utf-8') as f:
+            f.write(f"AlphaCut {__version__}, {time.strftime('%Y-%m-%d %H:%M:%S')}\n{msg}")
+    except OSError:
+        crash_file = 'could not be written'
+    if sys.stderr:
+        print(f"{msg}\nCrash log: {crash_file}", file=sys.stderr, flush=True)
+    if sys.platform == 'win32' and not _CLI_MODE:
         try:
             import ctypes
             ctypes.windll.user32.MessageBoxW(0, f"Crash log: {crash_file}\n\n{msg[:800]}", "AlphaCut: Fatal Error", 0x10)
         except Exception:
             pass
-    print(msg, file=sys.stderr)
     os._exit(1)
+
+def _is_cli_mode():
+    """Detect CLI/pipe mode from sys.argv before full arg parsing."""
+    flags = ['-i', '--input', '--pipe', '--watch-folder', '--version', '--runtime-info', '-h', '--help']
+    return any(arg == flag or arg.startswith(flag + '=') for arg in sys.argv for flag in flags)
+
+_CLI_MODE = _is_cli_mode()
+
+# File names can hold any letter, but Windows gives redirected output a code page that can't.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, 'reconfigure'):
+        _stream.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 if os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
     sys.excepthook = _exception_handler
@@ -52,13 +69,6 @@ if os.environ.get('QT_QPA_PLATFORM') != 'offscreen':
 # BOOTSTRAP
 # ═══════════════════════════════════════════════════════════════════════════════
 
-
-def _is_cli_mode():
-    """Detect CLI/pipe mode from sys.argv before full arg parsing."""
-    flags = ['-i', '--input', '--pipe', '--watch-folder', '--version', '--runtime-info', '-h', '--help']
-    return any(arg == flag or arg.startswith(flag + '=') for arg in sys.argv for flag in flags)
-
-_CLI_MODE = _is_cli_mode()
 
 ACCELERATOR_INSTALL_PROFILES = {
     'cpu': {
@@ -186,6 +196,34 @@ def _runtime_diagnostics(available_providers=None, ort_version=None, platform_na
     }
 
 
+# The first release in each FFmpeg branch with the fixes listed on ffmpeg.org/security.html (read 2026-12-23)
+FFMPEG_FIXED = {(9, 0): 0, (8, 1): 2, (8, 0): 3, (7, 1): 2, (7, 0): 3, (6, 1): 3, (6, 0): 1, (5, 1): 7, (5, 0): 3,
+                (4, 4): 6, (4, 3): 9, (4, 2): 11}
+
+
+@functools.lru_cache(maxsize=None)
+def ffmpeg_version(ffmpeg):
+    """Return the version FFmpeg reports, such as '9.0.1-full_build-www.gyan.dev', or ''."""
+    try:
+        text = subprocess.run([ffmpeg, '-version'], stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                              creationflags=_SUBPROCESS_FLAGS).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.SubprocessError):
+        return ''
+    return (re.match(r'ffmpeg version (\S+)', text) or ['', ''])[1]
+
+
+def flawed_ffmpeg(version):
+    """Return the release number, such as '8.0.1', when it has published security flaws, or ''.
+
+    Development builds and Linux distribution packages (6.1.1-3ubuntu5) pass. Their number doesn't tell what's fixed."""
+    release = re.match(r'n?((\d+)\.(\d+)(?:\.(\d+))?)(?![.\d]|-\d)', version)
+    if not release:
+        return ''
+    branch, patch = (int(release[2]), int(release[3])), int(release[4] or 0)
+    flawed = patch < FFMPEG_FIXED[branch] if branch in FFMPEG_FIXED else branch < min(FFMPEG_FIXED)
+    return release[1] if flawed else ''
+
+
 def _format_runtime_diagnostics(diagnostics=None, include_notes=True):
     if diagnostics is None:
         import onnxruntime as _ort
@@ -198,6 +236,10 @@ def _format_runtime_diagnostics(diagnostics=None, include_notes=True):
     if include_notes:
         for note in diagnostics.get('notes', []):
             lines.append(f"Runtime note: {note}")
+        ffmpeg = find_ffmpeg()
+        lines.append(f"FFmpeg {ffmpeg_version(ffmpeg) or 'version unknown'}" if ffmpeg else "FFmpeg: not found")
+        if ffmpeg and flawed_ffmpeg(ffmpeg_version(ffmpeg)):
+            lines.append("FFmpeg note: this release has known security flaws. Get the latest from https://ffmpeg.org/download.html")
         profiles = ', '.join(
             f"{profile['label']}={profile['gui']}/{profile['cli']}"
             for profile in ACCELERATOR_INSTALL_PROFILES.values()
@@ -478,9 +520,9 @@ BG_COLOR_LOCALE_KEYS = {
 }
 
 SMART_PRESETS = {
-    "Person talking to camera": 0, "Full body / movement": 3,
-    "General object / product": 1, "Anime / illustration": 5,
-    "Detailed cutout": 6,
+    "Person talking to camera": "u2net_human_seg (People)", "Full body / movement": "silueta (People: Lightweight)",
+    "General object / product": "u2net (General Purpose)", "Anime / illustration": "isnet-anime (Anime / Illustration)",
+    "Detailed cutout": "BiRefNet-general (General)",
 }
 
 SMART_PRESET_LOCALE_KEYS = {
@@ -492,6 +534,8 @@ SMART_PRESET_LOCALE_KEYS = {
 }
 
 # Auto-naming tokens: {name} {model} {format} {date} {time}
+SPILL_COLORS = ['green', 'blue', 'red']
+
 NAMING_PATTERNS = [
     "{name}_alphacut",
     "{name}_{model}",
@@ -707,37 +751,64 @@ def get_app_icon():
 # ═══════════════════════════════════════════════════════════════════════════════
 # SETTINGS / PRESETS / RECENT FILES
 # ═══════════════════════════════════════════════════════════════════════════════
-def load_settings():
-    if not os.path.isfile(SETTINGS_FILE):
+# Up to version 1.6.14 choices were saved as positions in these lists, so the lists must stay as they were.
+_SAVED_POSITIONS = {
+    'model_index': ('model', [
+        'u2net_human_seg (People)', 'u2net (General Purpose)', 'u2netp (Lightweight)', 'silueta (People: Lightweight)',
+        'isnet-general-use (General: High Quality)', 'isnet-anime (Anime / Illustration)', 'BiRefNet-general (General)',
+        'BiRefNet-portrait (Portraits: High Quality)', 'BiRefNet-general-lite (Fast + High Quality)',
+        'BiRefNet-matting (Alpha Matting)', 'BiRefNet-DIS (Dichotomous Segmentation)',
+        'BiRefNet-massive (Highest Quality: Large)']),
+    'format_index': ('format', [
+        'mp4', 'hevc', 'av1', 'webm', 'webp_anim', 'gif_anim', 'greenscreen', 'prores', 'matte', 'fg_alpha', 'png_seq',
+        'mp4_nvenc', 'hevc_nvenc', 'mp4_qsv', 'hevc_qsv']),
+    'naming_index': ('naming', None),
+    'spill_color_index': ('spill_color', None),
+    'bg_index': ('background', None),
+}
+
+def choices_by_name(saved):
+    """Return saved settings or a preset with old list positions turned into names."""
+    saved = dict(saved)
+    lists = {'naming': NAMING_PATTERNS, 'spill_color': SPILL_COLORS, 'background': list(BG_COLORS)}
+    for old, (name, choices) in _SAVED_POSITIONS.items():
+        position = saved.pop(old, None)
+        choices = choices or lists[name]
+        if name not in saved and isinstance(position, int) and 0 <= position < len(choices):
+            saved[name] = choices[position]
+    return saved
+
+def _load_json(path, what):
+    if not os.path.isfile(path):
         return {}
     try:
-        with open(SETTINGS_FILE, 'r') as f: return json.load(f)
-    except Exception as e:
-        _log_warning(f"Settings load failed: {e}")
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        raise ValueError("not a list of settings")
+    except (OSError, ValueError) as e:
+        _log_warning(f"{what} load failed: {e}")
         return {}
+
+def _store_json(path, data, what):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        _save_json(path, data)
+    except OSError as e:
+        _log_warning(f"{what} save failed: {e}")
+
+def load_settings():
+    return choices_by_name(_load_json(SETTINGS_FILE, 'Settings'))
 
 def save_settings(data):
-    os.makedirs(APP_DIR, exist_ok=True)
-    try:
-        with open(SETTINGS_FILE, 'w') as f: json.dump(data, f, indent=2)
-    except Exception as e:
-        _log_warning(f"Settings save failed: {e}")
+    _store_json(SETTINGS_FILE, data, 'Settings')
 
 def load_presets():
-    if not os.path.isfile(PRESETS_FILE):
-        return {}
-    try:
-        with open(PRESETS_FILE, 'r') as f: return json.load(f)
-    except Exception as e:
-        _log_warning(f"Preset load failed: {e}")
-        return {}
+    return {name: choices_by_name(p) for name, p in _load_json(PRESETS_FILE, 'Preset').items() if isinstance(p, dict)}
 
 def save_presets(data):
-    os.makedirs(APP_DIR, exist_ok=True)
-    try:
-        with open(PRESETS_FILE, 'w') as f: json.dump(data, f, indent=2)
-    except Exception as e:
-        _log_warning(f"Preset save failed: {e}")
+    _store_json(PRESETS_FILE, data, 'Preset')
 
 def get_recent_files():
     s = load_settings()
@@ -760,6 +831,18 @@ def generate_output_name(input_path, pattern, model_key, fmt):
     name = name.replace('{format}', fmt).replace('{date}', now[0]).replace('{time}', now[1])
     ext = format_extension(fmt)
     return os.path.join(os.path.dirname(input_path), f"{name}{ext}")
+
+def parse_bg_color(text):
+    """Turn "R,G,B" into a tuple. No text means no color."""
+    if not text:
+        return None
+    try:
+        color = tuple(int(part) for part in text.split(','))
+    except ValueError:
+        color = ()
+    if len(color) != 3 or not all(0 <= channel <= 255 for channel in color):
+        raise ValueError(f"Invalid --bg-color: {text} (use R,G,B format)")
+    return color
 
 def unique_output(path, taken):
     """Number *path* if another job in this run already writes it. *taken* holds the paths given out so far."""
@@ -883,6 +966,8 @@ def _watch_preset_to_cli_options(preset):
 
     if preset.get('output_pattern'):
         options['output_pattern'] = str(preset['output_pattern'])
+    elif preset.get('naming'):
+        options['output_pattern'] = str(preset['naming'])
     elif 'naming_index' in preset:
         idx = _watch_int(preset.get('naming_index'), 0, 0, len(NAMING_PATTERNS) - 1)
         options['output_pattern'] = NAMING_PATTERNS[idx]
@@ -923,14 +1008,14 @@ def _watch_preset_to_cli_options(preset):
     if 'no_audio' in preset:
         options['audio'] = not _watch_bool(preset.get('no_audio'), False)
 
-    spill_colors = ['green', 'blue', 'red']
+    spill_colors = SPILL_COLORS
     if preset.get('spill_color') in spill_colors:
         options['spill_color'] = preset['spill_color']
     elif 'spill_color_index' in preset:
         idx = _watch_int(preset.get('spill_color_index'), 0, 0, len(spill_colors) - 1)
         options['spill_color'] = spill_colors[idx]
 
-    bg_color = preset.get('bg_color')
+    bg_color = preset.get('bg_color') or BG_COLORS.get(preset.get('background'))
     if isinstance(bg_color, (list, tuple)) and len(bg_color) == 3:
         options['bg_color'] = ','.join(str(_watch_int(c, 0, 0, 255)) for c in bg_color)
     elif isinstance(bg_color, str) and bg_color.strip():
@@ -948,7 +1033,7 @@ def _load_watch_preset(preset_ref):
         return {}
     if os.path.isfile(preset_ref):
         with open(preset_ref, 'r', encoding='utf-8') as f:
-            return _watch_preset_to_cli_options(json.load(f))
+            return _watch_preset_to_cli_options(choices_by_name(json.load(f)))
     presets = load_presets()
     if preset_ref in presets:
         return _watch_preset_to_cli_options(presets[preset_ref])
@@ -3543,6 +3628,19 @@ def make_slider(label_text, min_val, max_val, default, suffix=""):
 # ═══════════════════════════════════════════════════════════════════════════════
 # UPDATE CHECKER
 # ═══════════════════════════════════════════════════════════════════════════════
+class EncoderTrialWorker(QThread):
+    """Asks FFmpeg for its version and tries the hardware encoders. It can take seconds, so the window doesn't wait."""
+    flawed = pyqtSignal(str)
+    found = pyqtSignal(dict)
+
+    def run(self):
+        ffmpeg = find_ffmpeg()
+        release = flawed_ffmpeg(ffmpeg_version(ffmpeg)) if ffmpeg else ''
+        if release:
+            self.flawed.emit(release)
+        self.found.emit(available_output_formats())
+
+
 class UpdateChecker(QThread):
     result = pyqtSignal(dict)   # {available, tag, url, current, body}
     error = pyqtSignal(str)
@@ -3753,9 +3851,15 @@ class AlphaCutWindow(QMainWindow):
         self._chroma_result = None; self._chroma_detect_worker = None
         self._thumbnail_loader = None
         self._build_menu_bar(); self._build_ui(); self._setup_tray()
+        self._wanted_format = None
         self._check_ffmpeg(); self._load_settings()
-        # Auto-check for updates on startup (silent)
-        self._check_updates_silent()
+        self._encoder_trial = EncoderTrialWorker()
+        self._encoder_trial.flawed.connect(self._show_ffmpeg_notice)
+        self._encoder_trial.found.connect(self._add_formats)
+        self._encoder_trial.start()
+        # The app's only automatic network request
+        if self.act_auto_update.isChecked():
+            self._check_updates_silent()
 
     def _build_menu_bar(self):
         mb = self.menuBar()
@@ -3782,6 +3886,8 @@ class AlphaCutWindow(QMainWindow):
         help_menu = mb.addMenu(_tr("menu.help", "Help"))
         act_update = QAction(_tr("menu.check_updates", "Check for Updates..."), self)
         act_update.triggered.connect(self._check_updates_manual); help_menu.addAction(act_update)
+        self.act_auto_update = QAction(_tr("menu.auto_update", "Check for Updates at Startup"), self, checkable=True, checked=True)
+        self.act_auto_update.triggered.connect(lambda: self._save_settings()); help_menu.addAction(self.act_auto_update)
         help_menu.addSeparator()
         act_github = QAction(_tr("menu.github", "GitHub Repository"), self)
         act_github.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(f"https://github.com/{GITHUB_REPO}")))
@@ -3808,6 +3914,13 @@ class AlphaCutWindow(QMainWindow):
         # ── LEFT PANEL ──
         left = QWidget(); left.setMinimumWidth(340); left.setMaximumWidth(420)
         ll = QVBoxLayout(left); ll.setContentsMargins(0,0,0,0); ll.setSpacing(4)
+
+        self.ffmpeg_notice = QWidget(); nl = QHBoxLayout(self.ffmpeg_notice); nl.setContentsMargins(0,0,0,4)
+        self.lbl_ffmpeg = QLabel(); self.lbl_ffmpeg.setWordWrap(True); self.lbl_ffmpeg.setOpenExternalLinks(True)
+        self.lbl_ffmpeg.setStyleSheet("color: #fde68a;"); nl.addWidget(self.lbl_ffmpeg, 1)
+        btn_notice = QPushButton(_tr("btn.dismiss", "Dismiss")); btn_notice.setObjectName("secondary")
+        btn_notice.clicked.connect(self._dismiss_ffmpeg_notice); nl.addWidget(btn_notice)
+        self.ffmpeg_notice.setVisible(False); ll.addWidget(self.ffmpeg_notice)
 
         # Input
         grp_in = QGroupBox(_tr("group.input", "INPUT")); gl = QVBoxLayout(grp_in); gl.setSpacing(4)
@@ -3853,8 +3966,7 @@ class AlphaCutWindow(QMainWindow):
         sl.addWidget(self.combo_model)
         lbl2 = QLabel(_tr("label.output_format", "Output Format")); lbl2.setObjectName("accent"); sl.addWidget(lbl2)
         self.combo_fmt = QComboBox()
-        self._format_items = available_output_formats()
-        for name, fmt_id in self._format_items.items():
+        for name, fmt_id in OUTPUT_FORMATS.items():  # hardware encoders join once they pass a trial
             self.combo_fmt.addItem(name, fmt_id)
         self.combo_fmt.currentIndexChanged.connect(self._format_changed); sl.addWidget(self.combo_fmt)
         self.lbl_estimate = QLabel(""); self.lbl_estimate.setObjectName("subtitle"); sl.addWidget(self.lbl_estimate)
@@ -3868,9 +3980,6 @@ class AlphaCutWindow(QMainWindow):
         self.spin_gpu = QSpinBox(); self.spin_gpu.setRange(-1, 16); self.spin_gpu.setValue(-1)
         self.spin_gpu.setSpecialValueText("Auto")
         gpu_row.addWidget(self.spin_gpu); sl.addLayout(gpu_row)
-        self.chk_fp16 = QCheckBox(_tr("chk.fp16", "FP16 inference (GPU)"))
-        self.chk_fp16.setToolTip(_tr("tip.fp16", "Use half precision when supported. Compare output quality on your hardware."))
-        sl.addWidget(self.chk_fp16)
         self.chk_audio = QCheckBox(_tr("chk.keep_audio", "Keep original audio")); self.chk_audio.setChecked(True); sl.addWidget(self.chk_audio)
 
         # Naming pattern
@@ -3908,7 +4017,7 @@ class AlphaCutWindow(QMainWindow):
         w5, self.sl_spill, _ = make_slider(_tr("label.spill_suppress", "Spill Suppress"), 0, 100, 0, "%"); cl.addWidget(w5)
         spill_row = QHBoxLayout(); spill_row.addWidget(QLabel(_tr("label.spill_color", "Spill Color")))
         self.combo_spill = QComboBox()
-        for sc in ['green', 'blue', 'red']:
+        for sc in SPILL_COLORS:
             self.combo_spill.addItem(_tr(f"color.{sc}", sc.capitalize()), sc)
         spill_row.addWidget(self.combo_spill); cl.addLayout(spill_row)
 
@@ -4074,7 +4183,6 @@ class AlphaCutWindow(QMainWindow):
         self.sl_quality.setAccessibleName("Output quality")
         self.spin_res.setAccessibleName("Max resolution")
         self.spin_gpu.setAccessibleName("GPU device")
-        self.chk_fp16.setAccessibleName("FP16 half-precision inference")
         self.sl_edge.setAccessibleName("Edge softness")
         self.sl_shift.setAccessibleName("Mask shift")
         self.sl_temporal.setAccessibleName("Temporal smoothing")
@@ -4137,7 +4245,7 @@ class AlphaCutWindow(QMainWindow):
         order = [
             self.drop_zone, self.btn_browse, self.btn_batch, self.btn_recent,
             self.combo_smart, self.combo_model, self.combo_fmt, self.sl_quality,
-            self.spin_res, self.spin_gpu, self.chk_fp16, self.chk_audio,
+            self.spin_res, self.spin_gpu, self.chk_audio,
             self.combo_naming, self.combo_presets, self.btn_save_preset,
             self.sl_edge, self.sl_shift, self.sl_temporal, self.sl_frame_skip,
             self.chk_invert, self.sl_spill, self.combo_spill, self.sl_shadow,
@@ -4160,11 +4268,20 @@ class AlphaCutWindow(QMainWindow):
     def _log(self, msg): self.log_view.append(msg)
     def _toast_msg(self, text, duration=3000): self._toast.show_toast(text, duration)
 
+    def _has_ffmpeg(self):
+        """Return whether FFmpeg is installed, and say so when it isn't."""
+        if find_ffmpeg():
+            return True
+        text = _tr("toast.ffmpeg_missing", "Video needs FFmpeg, and it isn't installed. The log has the link.")
+        self._toast_msg(text, 6000)
+        self._log(f"ERROR: {text}\nhttps://ffmpeg.org/download.html")
+        return False
+
     def _smart_pick(self, index):
         if index <= 0: return
         name = list(SMART_PRESETS.keys())[index - 1]
         label = _tr(f"preset.{SMART_PRESET_LOCALE_KEYS[name]}", name)
-        self.combo_model.setCurrentIndex(SMART_PRESETS[name]); self._log(_trf("log.preset", "Preset: {name}", name=label))
+        self.combo_model.setCurrentText(SMART_PRESETS[name]); self._log(_trf("log.preset", "Preset: {name}", name=label))
 
     def _animate_progress(self):
         self._glow_phase += 0.12; pulse = 0.5 + 0.5 * math.sin(self._glow_phase)
@@ -4187,14 +4304,14 @@ class AlphaCutWindow(QMainWindow):
 
     def _update_res_suggestion(self):
         if not self._video_info: self.lbl_res_suggest.setText(""); return
-        model_key = list(MODELS.keys())[self.combo_model.currentIndex()]
+        model_key = self._model_key()
         suggested, msg = suggest_resolution(self._video_info, model_key)
         self.lbl_res_suggest.setText(msg)
 
     # ── Benchmark ──
     def _run_benchmark(self):
-        if not self._input_path or not find_ffmpeg(): return
-        model_key = list(MODELS.keys())[self.combo_model.currentIndex()]
+        if not self._input_path or not self._has_ffmpeg(): return
+        model_key = self._model_key()
         comp = self._get_compositing_params()
         roi, mask_edits = self._mask_controls()
         self.btn_benchmark.setEnabled(False); self.btn_benchmark.setText(_tr("status.running", "Running..."))
@@ -4273,6 +4390,21 @@ class AlphaCutWindow(QMainWindow):
         if ff: self._log(f"FFmpeg: {ff}")
         else: self._log(_tr("log.ffmpeg_not_found", "FFmpeg not found!")); self.lbl_status.setText(_tr("status.ffmpeg_required", "FFmpeg required"))
 
+    def _show_ffmpeg_notice(self, release):
+        self._flawed_ffmpeg = release
+        if load_settings().get('ffmpeg_notice_dismissed') == release:
+            return
+        text = _trf("notice.ffmpeg_flawed", "FFmpeg {version} has known security flaws. Update it before you open videos from "
+                    "people you don't know.", version=release)
+        self.lbl_ffmpeg.setText(f'{text} <a style="color:#c7d2fe" href="https://ffmpeg.org/download.html">'
+                                f'{_tr("notice.ffmpeg_link", "Get FFmpeg")}</a>')
+        self.ffmpeg_notice.setVisible(True)
+        self._log(text)
+
+    def _dismiss_ffmpeg_notice(self):
+        self.ffmpeg_notice.setVisible(False)
+        save_settings({**load_settings(), 'ffmpeg_notice_dismissed': self._flawed_ffmpeg})
+
     def _bg_changed(self, index):
         key = list(BG_COLORS.keys())[index]
         val = BG_COLORS[key]
@@ -4329,18 +4461,7 @@ class AlphaCutWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, _tr("dialog.save_preset", "Save Preset"), _tr("label.preset_name", "Preset name:"))
         if not ok or not name.strip(): return
         presets = load_presets()
-        presets[name.strip()] = {
-            'model_index': self.combo_model.currentIndex(), 'format_index': self.combo_fmt.currentIndex(),
-            'max_res': self.spin_res.value(), 'edge_softness': self.sl_edge.value(),
-            'mask_shift': self.sl_shift.value(), 'temporal_smooth': self.sl_temporal.value(),
-            'keep_audio': self.chk_audio.isChecked(), 'naming_index': self.combo_naming.currentIndex(),
-            'frame_skip': self.sl_frame_skip.value(), 'gpu_device': self.spin_gpu.value(),
-            'fp16': self.chk_fp16.isChecked(),
-            'invert_mask': self.chk_invert.isChecked(), 'spill_strength': self.sl_spill.value(),
-            'spill_color_index': self.combo_spill.currentIndex(),
-            'shadow_strength': self.sl_shadow.value(), 'bg_index': self.combo_bg.currentIndex(),
-            'quality': self.sl_quality.value(),
-        }
+        presets[name.strip()] = self._current_choices()
         save_presets(presets); self._refresh_presets(); self._toast_msg(_trf("toast.preset_saved", "Preset saved: {name}", name=name.strip()))
 
     def _load_preset(self, index):
@@ -4348,71 +4469,78 @@ class AlphaCutWindow(QMainWindow):
         name = self.combo_presets.itemText(index); presets = load_presets()
         p = presets.get(name, {})
         if not p: return
-        if 'model_index' in p: self.combo_model.setCurrentIndex(min(p['model_index'], self.combo_model.count()-1))
-        if 'format_index' in p: self.combo_fmt.setCurrentIndex(min(p['format_index'], self.combo_fmt.count()-1))
-        if 'max_res' in p: self.spin_res.setValue(p['max_res'])
-        if 'edge_softness' in p: self.sl_edge.setValue(p['edge_softness'])
-        if 'mask_shift' in p: self.sl_shift.setValue(p['mask_shift'])
-        if 'temporal_smooth' in p: self.sl_temporal.setValue(p['temporal_smooth'])
-        if 'keep_audio' in p: self.chk_audio.setChecked(p['keep_audio'])
-        if 'naming_index' in p: self.combo_naming.setCurrentIndex(min(p['naming_index'], self.combo_naming.count()-1))
-        if 'frame_skip' in p: self.sl_frame_skip.setValue(p['frame_skip'])
-        if 'gpu_device' in p: self.spin_gpu.setValue(max(self.spin_gpu.minimum(), min(int(p['gpu_device']), self.spin_gpu.maximum())))
-        if 'fp16' in p: self.chk_fp16.setChecked(p['fp16'])
-        if 'invert_mask' in p: self.chk_invert.setChecked(p['invert_mask'])
-        if 'spill_strength' in p: self.sl_spill.setValue(p['spill_strength'])
-        if 'spill_color_index' in p: self.combo_spill.setCurrentIndex(min(p['spill_color_index'], self.combo_spill.count()-1))
-        if 'shadow_strength' in p: self.sl_shadow.setValue(p['shadow_strength'])
-        if 'bg_index' in p: self.combo_bg.setCurrentIndex(min(p['bg_index'], self.combo_bg.count()-1))
-        if 'quality' in p: self.sl_quality.setValue(p['quality'])
+        self._apply_choices(p)
         self._toast_msg(_trf("toast.preset_loaded", "Loaded: {name}", name=name))
 
     # ── Settings ──
-    def _load_settings(self):
-        s = load_settings()
-        if 'model_index' in s: self.combo_model.setCurrentIndex(min(s['model_index'], self.combo_model.count()-1))
-        if 'format_index' in s: self.combo_fmt.setCurrentIndex(min(s['format_index'], self.combo_fmt.count()-1))
-        if 'max_res' in s: self.spin_res.setValue(s['max_res'])
-        if 'edge_softness' in s: self.sl_edge.setValue(s['edge_softness'])
-        if 'mask_shift' in s: self.sl_shift.setValue(s['mask_shift'])
-        if 'temporal_smooth' in s: self.sl_temporal.setValue(s['temporal_smooth'])
-        if 'keep_audio' in s: self.chk_audio.setChecked(s['keep_audio'])
-        if 'naming_index' in s: self.combo_naming.setCurrentIndex(min(s['naming_index'], self.combo_naming.count()-1))
-        if 'frame_skip' in s: self.sl_frame_skip.setValue(s['frame_skip'])
-        if 'gpu_device' in s:
-            try:
-                gpu_device = int(s['gpu_device'])
-                self.spin_gpu.setValue(max(self.spin_gpu.minimum(), min(gpu_device, self.spin_gpu.maximum())))
-            except (TypeError, ValueError):
-                pass
-        if 'fp16' in s: self.chk_fp16.setChecked(s['fp16'])
-        if 'invert_mask' in s: self.chk_invert.setChecked(s['invert_mask'])
-        if 'spill_strength' in s: self.sl_spill.setValue(s['spill_strength'])
-        if 'spill_color_index' in s: self.combo_spill.setCurrentIndex(min(s['spill_color_index'], self.combo_spill.count()-1))
-        if 'shadow_strength' in s: self.sl_shadow.setValue(s['shadow_strength'])
-        if 'bg_index' in s: self.combo_bg.setCurrentIndex(min(s['bg_index'], self.combo_bg.count()-1))
-        if 'quality' in s: self.sl_quality.setValue(s['quality'])
-        if 'brush_size' in s:
-            try:
-                brush_size = int(s['brush_size'])
-                self.spin_brush.setValue(max(self.spin_brush.minimum(), min(brush_size, self.spin_brush.maximum())))
-            except (TypeError, ValueError):
-                pass
+    def _model_key(self):
+        return list(MODELS)[self.combo_model.currentIndex()]
 
-    def _save_settings(self):
-        s = load_settings()
-        s.update({'model_index': self.combo_model.currentIndex(), 'format_index': self.combo_fmt.currentIndex(),
+    def _current_choices(self):
+        """Every control's value, with list choices by name so a changed list can't shift them."""
+        comp = self._get_compositing_params()
+        return {
+            'model': self._model_key(), 'format': self._wanted_format or self._current_format(),
+            'naming': self.combo_naming.currentText(),
             'max_res': self.spin_res.value(), 'edge_softness': self.sl_edge.value(),
             'mask_shift': self.sl_shift.value(), 'temporal_smooth': self.sl_temporal.value(),
-            'keep_audio': self.chk_audio.isChecked(), 'naming_index': self.combo_naming.currentIndex(),
-            'frame_skip': self.sl_frame_skip.value(), 'gpu_device': self.spin_gpu.value(),
-            'fp16': self.chk_fp16.isChecked(),
-            'invert_mask': self.chk_invert.isChecked(), 'spill_strength': self.sl_spill.value(),
-            'spill_color_index': self.combo_spill.currentIndex(),
-            'shadow_strength': self.sl_shadow.value(), 'bg_index': self.combo_bg.currentIndex(),
-            'quality': self.sl_quality.value(),
-            'brush_size': self.spin_brush.value()})
-        save_settings(s)
+            'keep_audio': self.chk_audio.isChecked(), 'frame_skip': self.sl_frame_skip.value(),
+            'gpu_device': self.spin_gpu.value(), 'invert_mask': self.chk_invert.isChecked(),
+            'spill_strength': self.sl_spill.value(), 'spill_color': comp['spill_color'],
+            'shadow_strength': self.sl_shadow.value(), 'quality': self.sl_quality.value(),
+            'background': list(BG_COLORS)[self.combo_bg.currentIndex()],
+            'bg_color': comp['bg_color'], 'bg_image_path': comp['bg_image_path'],
+        }
+
+    def _apply_choices(self, saved):
+        """Set the controls from a preset or the settings file. A choice that no longer exists is left alone."""
+        def pick(combo, position):
+            if position >= 0: combo.setCurrentIndex(position)
+        if 'model' in saved: pick(self.combo_model, self.combo_model.findText(str(saved['model'])))
+        if 'format' in saved:
+            pick(self.combo_fmt, self.combo_fmt.findData(saved['format']))
+            # A hardware format may still be on trial. It's picked when it arrives, unless the user chooses another first.
+            self._wanted_format = saved['format'] if self.combo_fmt.findData(saved['format']) < 0 else None
+        if 'naming' in saved: pick(self.combo_naming, self.combo_naming.findText(str(saved['naming'])))
+        if 'spill_color' in saved: pick(self.combo_spill, self.combo_spill.findData(saved['spill_color']))
+        for name, control in (
+                ('max_res', self.spin_res), ('edge_softness', self.sl_edge), ('mask_shift', self.sl_shift),
+                ('temporal_smooth', self.sl_temporal), ('frame_skip', self.sl_frame_skip), ('gpu_device', self.spin_gpu),
+                ('spill_strength', self.sl_spill), ('shadow_strength', self.sl_shadow), ('quality', self.sl_quality),
+                ('brush_size', self.spin_brush)):
+            try:
+                if name in saved: control.setValue(max(control.minimum(), min(int(saved[name]), control.maximum())))
+            except (TypeError, ValueError):
+                pass
+        if 'keep_audio' in saved: self.chk_audio.setChecked(bool(saved['keep_audio']))
+        if 'invert_mask' in saved: self.chk_invert.setChecked(bool(saved['invert_mask']))
+        if saved.get('background') in BG_COLORS:
+            self._restore_background(saved['background'], saved.get('bg_color'), saved.get('bg_image_path'))
+
+    def _restore_background(self, name, color, image):
+        """Select a background without opening the color or file picker."""
+        kind, note = BG_COLORS[name], ''
+        if kind == 'custom' and isinstance(color, (list, tuple)) and len(color) == 3:
+            self._bg_custom_color = tuple(color)
+            note = _trf("label.custom_color", "Custom: {color}", color=QColor(*color).name())
+        elif kind == 'image' and image and os.path.isfile(image):
+            self._bg_image_path = image
+            note = os.path.basename(image)
+        elif kind in ('custom', 'image'):
+            return
+        self.combo_bg.blockSignals(True)
+        self.combo_bg.setCurrentIndex(list(BG_COLORS).index(name))
+        self.combo_bg.blockSignals(False)
+        self.lbl_bg_info.setText(note)
+
+    def _load_settings(self):
+        saved = load_settings()
+        self._apply_choices(saved)
+        self.act_auto_update.setChecked(saved.get('check_updates', True) is not False)
+
+    def _save_settings(self):
+        save_settings({**load_settings(), **self._current_choices(), 'brush_size': self.spin_brush.value(),
+                       'check_updates': self.act_auto_update.isChecked()})
 
     # ── Input ──
     def _browse(self):
@@ -4514,7 +4642,7 @@ class AlphaCutWindow(QMainWindow):
         if row < 0 or row >= len(self._batch_jobs):
             return ""
         settings = self._batch_job_settings.get(row, {})
-        model_key = settings.get('model_key') or list(MODELS.keys())[self.combo_model.currentIndex()]
+        model_key = settings.get('model_key') or self._model_key()
         path = self._batch_jobs[row]
         ext = os.path.splitext(path)[1].lower()
         if ext in IMAGE_EXTENSIONS:
@@ -4558,7 +4686,7 @@ class AlphaCutWindow(QMainWindow):
         model_combo = QComboBox()
         for name in MODELS:
             model_combo.addItem(name, name)
-        model_value = current.get('model_key') or list(MODELS.keys())[self.combo_model.currentIndex()]
+        model_value = current.get('model_key') or self._model_key()
         model_combo.setCurrentIndex(max(0, model_combo.findData(model_value)))
         lay.addWidget(model_combo)
         lay.addWidget(QLabel(_tr("label.output_format", "Output Format")))
@@ -4635,7 +4763,16 @@ class AlphaCutWindow(QMainWindow):
     def _current_format(self):
         return self.combo_fmt.currentData() or 'mp4'
 
+    def _add_formats(self, formats):
+        wanted = self._wanted_format
+        for name, fmt_id in formats.items():
+            if self.combo_fmt.findData(fmt_id) < 0:
+                self.combo_fmt.addItem(name, fmt_id)
+        if wanted and self.combo_fmt.findData(wanted) >= 0:
+            self.combo_fmt.setCurrentIndex(self.combo_fmt.findData(wanted))
+
     def _format_changed(self, index):
+        self._wanted_format = None
         self._update_estimate()
         self._refresh_batch_settings_display()
 
@@ -4669,8 +4806,8 @@ class AlphaCutWindow(QMainWindow):
     # ── Preview ──
     def _preview_frame(self):
         if not self._input_path: return
-        if os.path.splitext(self._input_path)[1].lower() in VIDEO_EXTENSIONS and not find_ffmpeg(): return
-        model_key = list(MODELS.keys())[self.combo_model.currentIndex()]
+        if os.path.splitext(self._input_path)[1].lower() in VIDEO_EXTENSIONS and not self._has_ffmpeg(): return
+        model_key = self._model_key()
         comp = self._get_compositing_params()
         roi, mask_edits = self._mask_controls()
         self.btn_preview.setEnabled(False); self.btn_preview.setText(_tr("status.previewing", "Previewing..."))
@@ -4724,10 +4861,8 @@ class AlphaCutWindow(QMainWindow):
             preview_path = next((p for p in self._batch_jobs if os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS), self._input_path)
         if not preview_path or os.path.splitext(preview_path)[1].lower() not in VIDEO_EXTENSIONS:
             return
-        if not find_ffmpeg():
-            self._toast_msg("FFmpeg required for preview clip")
-            return
-        model_key = list(MODELS.keys())[self.combo_model.currentIndex()]
+        if not self._has_ffmpeg(): return
+        model_key = self._model_key()
         fmt = self._current_format()
         preview_fmt = 'mp4' if fmt in ('png_seq', 'fg_alpha') else fmt
         comp = self._get_compositing_params()
@@ -4791,9 +4926,9 @@ class AlphaCutWindow(QMainWindow):
             (self._batch_jobs and any(os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS for p in self._batch_jobs))
             or (not self._batch_jobs and not self._is_image)
         )
-        if needs_ffmpeg and not find_ffmpeg(): return
+        if needs_ffmpeg and not self._has_ffmpeg(): return
         self._save_settings()
-        model_key = list(MODELS.keys())[self.combo_model.currentIndex()]
+        model_key = self._model_key()
         fmt = self._current_format()
         pattern = self.combo_naming.currentText()
 
@@ -5017,7 +5152,8 @@ class AlphaCutWindow(QMainWindow):
         self._save_settings(); self._stop_glow()
         if self._tray: self._tray.hide()
         # Cancel all workers first, then wait (parallel cancel, sequential wait)
-        workers = [self._worker, self._batch_worker, self._preview_worker, self._quick_preview_worker, self._benchmark_worker, self._model_dl_worker]
+        workers = [self._worker, self._batch_worker, self._preview_worker, self._quick_preview_worker, self._benchmark_worker,
+                   self._model_dl_worker, self._encoder_trial, self._update_checker]
         for w in workers:
             if w and w.isRunning() and hasattr(w, 'cancel'): w.cancel()
         for w in workers:
@@ -5151,15 +5287,11 @@ def run_cli(args):
 
     # Parse bg_color once
     bg_color = None
-    if args.bg_color:
-        try:
-            parts = [int(x.strip()) for x in args.bg_color.split(',')]
-            if len(parts) != 3 or any(p < 0 or p > 255 for p in parts):
-                raise ValueError("expected three 0-255 channels")
-            bg_color = tuple(parts)
-        except ValueError:
-            _error(f"Invalid --bg-color: {args.bg_color} (use R,G,B format)")
-            _finish()
+    try:
+        bg_color = parse_bg_color(args.bg_color)
+    except ValueError as error:
+        _error(str(error))
+        _finish()
 
     taken = set()
     for inp in args.input:
@@ -5359,9 +5491,8 @@ def run_watch_folder(args):
 # PIPE MODE: raw RGBA to stdout for FFmpeg/scriptable pipelines
 # ═══════════════════════════════════════════════════════════════════════════════
 def _open_pipe_decoder(cmd):
-    """Open FFmpeg for pipe mode without risking a blocked stderr pipe."""
-    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            creationflags=_SUBPROCESS_FLAGS)
+    """Open FFmpeg for pipe mode. Its messages go straight to our stderr, so no pipe can fill up and block."""
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS)
 
 
 def run_pipe(args):
@@ -5395,17 +5526,10 @@ def run_pipe(args):
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)
 
-    bg_color = None
-    if args.bg_color:
-        try:
-            parts = [int(x.strip()) for x in args.bg_color.split(',')]
-            if len(parts) == 3:
-                bg_color = tuple(parts)
-        except ValueError:
-            pass
     try:
+        bg_color = parse_bg_color(args.bg_color)
         bg_image = open_background(args.bg_image)
-    except JobError as error:
+    except (ValueError, JobError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)
     if bg_image:
@@ -5418,18 +5542,20 @@ def run_pipe(args):
                         gpu_device=args.gpu_device)
     engine.reset_temporal()
 
-    cmd = [ffmpeg, '-v', 'warning', '-i', inp, '-r', str(fps), *decode_filter_args(info, args.max_res)]
+    cmd = [ffmpeg, '-nostdin', '-v', 'error', '-i', inp, '-r', str(fps), *decode_filter_args(info, args.max_res)]
     cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
 
     proc = _open_pipe_decoder(cmd)
     frame_size = sw * sh * 3
     stdout_bin = sys.stdout.buffer
     frame_num = 0
+    broken = False
 
     try:
         while True:
             raw = proc.stdout.read(frame_size)
             if len(raw) < frame_size:
+                broken = bool(proc.wait())
                 break
             img = Image.frombytes('RGB', (sw, sh), raw)
             mask = engine.predict_mask(img)
@@ -5447,6 +5573,9 @@ def run_pipe(args):
         proc.terminate()
         proc.wait()
 
+    if broken:
+        print(f"ERROR: FFmpeg could not read the whole video. {frame_num} frames were written.", file=sys.stderr)
+        sys.exit(1)
     print(f"PIPE: done: {frame_num} frames", file=sys.stderr)
 
 
@@ -5520,6 +5649,10 @@ def main():
         parser.error('--review-dir and --review-input must be supplied together')
     if args.review_dir and (args.input or args.watch_folder or args.pipe):
         parser.error('Release review cannot be combined with processing modes')
+    if args.pipe and not args.input:
+        parser.error('--pipe needs --input')
+    global _CLI_MODE
+    _CLI_MODE = _CLI_MODE or bool(args.input or args.watch_folder)  # short forms such as -iclip.mp4
 
     if args.runtime_info:
         print(_format_runtime_diagnostics(include_notes=True))

@@ -724,6 +724,7 @@ class TestWatchFolderMode:
                 'OUTPUT_FORMATS': {'MP4': 'mp4', 'WebM': 'webm'},
                 'HARDWARE_OUTPUT_FORMATS': {'NVENC': 'mp4_nvenc'},
                 'NAMING_PATTERNS': ['{name}_alphacut', '{name}_{model}', '{name}_{format}'],
+                'SPILL_COLORS': ['green', 'blue', 'red'],
             },
         )
 

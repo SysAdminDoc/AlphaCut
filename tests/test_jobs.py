@@ -245,7 +245,7 @@ def test_same_named_files_each_get_an_output_in_the_window(engine, same_names, t
     number, switch = Fake(value=lambda: 0), Fake(isChecked=lambda: False)
     window = Fake(_batch_jobs=[str(p) for p in sorted(same_names.iterdir())], _batch_job_settings={},
                   _get_compositing_params=dict, _mask_controls=lambda: (None, None), _begin_processing=lambda: None,
-                  chk_audio=switch, chk_fp16=switch, **{name: number for name in (
+                  chk_audio=switch, **{name: number for name in (
                       'spin_res', 'spin_gpu', 'sl_edge', 'sl_shift', 'sl_temporal', 'sl_frame_skip', 'sl_quality')})
     with pytest.raises(StopIteration):
         AlphaCut.AlphaCutWindow._start_batch(window, 'any', 'png_seq', '{name}')
@@ -282,6 +282,64 @@ def test_same_named_files_each_get_an_output_from_a_watched_folder(engine, same_
     for path in out.glob('*.png'):
         path.rename(pictures / path.name)
     assert len(os.listdir(pictures)) == 3 and _colors(pictures) == EVERY_COLOR
+
+
+@pytest.mark.parametrize('argv,dialogs', [(['-i', 'clip.mp4'], 0), (['-iclip.mp4'], 0), (['--watch-folder', 'in'], 0), ([], 1)])
+def test_crash_leaves_a_log_and_only_the_window_shows_a_dialog(tmp_path, argv, dialogs):
+    script = tmp_path / 'crash.py'
+    script.write_text("""
+import ctypes, sys, types
+shown = []
+if sys.platform == 'win32':
+    ctypes.windll.user32.MessageBoxW = lambda *a: shown.append(a)
+import AlphaCut
+def fail(*a):
+    raise RuntimeError('boom')
+AlphaCut.run_cli = AlphaCut.run_watch_folder = AlphaCut.QApplication = fail
+AlphaCut.os._exit = lambda code: print('exit', code, 'dialogs', len(shown), flush=True)
+AlphaCut.main()
+""", encoding='utf-8')
+    env = {**os.environ, 'USERPROFILE': str(tmp_path), 'HOME': str(tmp_path),
+           'PYTHONPATH': os.path.dirname(os.path.abspath(AlphaCut.__file__))}
+    env.pop('QT_QPA_PLATFORM', None)
+    done = subprocess.run([sys.executable, str(script), *argv], env=env, capture_output=True, text=True, timeout=120)
+    assert f"exit 1 dialogs {dialogs if sys.platform == 'win32' else 0}" in done.stdout, done.stderr
+    log = (tmp_path / '.alphacut' / 'crash.log').read_text(encoding='utf-8')
+    assert 'RuntimeError: boom' in log and AlphaCut.__version__ in log and 'RuntimeError: boom' in done.stderr
+
+
+@pytest.mark.parametrize('button', ['_start', '_preview_frame', '_preview_clip', '_run_benchmark'])
+def test_buttons_say_when_ffmpeg_is_missing(monkeypatch, button):
+    from types import SimpleNamespace as Fake
+    monkeypatch.setattr(AlphaCut, 'find_ffmpeg', lambda: None)
+    toasts, log = [], []
+    window = Fake(_input_path='clip.mp4', _batch_jobs=[], _is_image=False, _log=log.append,
+                  _toast_msg=lambda text, duration=0: toasts.append(text))
+    window._has_ffmpeg = lambda: AlphaCut.AlphaCutWindow._has_ffmpeg(window)
+    getattr(AlphaCut.AlphaCutWindow, button)(window)
+    assert 'FFmpeg' in toasts[0] and 'https://ffmpeg.org' in log[0]
+
+
+def _pipe(*options):
+    args = AlphaCut.build_parser().parse_args(['--pipe', *options])
+    with pytest.raises(SystemExit) as stop:
+        AlphaCut.run_pipe(args)
+    return stop.value.code
+
+
+def test_pipe_reports_a_video_that_stops_decoding(engine, clip, monkeypatch, capfd):
+    half = "import sys; sys.stdout.buffer.write(bytes(32 * 32 * 3)); sys.stdout.flush(); sys.exit(1)"
+    real = AlphaCut._open_pipe_decoder
+    monkeypatch.setattr(AlphaCut, '_open_pipe_decoder', lambda cmd: real([sys.executable, '-c', half]))
+    assert _pipe('-i', str(clip)) == 1
+    assert '1 frames were written' in capfd.readouterr().err
+
+
+def test_pipe_refuses_a_bad_color_or_background(engine, clip, tmp_path, capfd):
+    assert _pipe('-i', str(clip), '--bg-color', '300,0,0') == 1
+    assert _pipe('-i', str(clip), '--bg-image', str(tmp_path / 'missing.png')) == 1
+    errors = capfd.readouterr().err
+    assert 'Invalid --bg-color' in errors and 'missing.png' in errors
 
 
 def test_only_encoders_that_pass_a_trial_are_offered(monkeypatch):

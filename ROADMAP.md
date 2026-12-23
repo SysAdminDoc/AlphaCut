@@ -27,13 +27,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Acceptance: WHEN free space is below the frames plus output estimate, the system SHALL stop before extraction and show both numbers.
   - Complexity: S
 
-- [ ] P1 — Make failures visible and leave a log behind
-  - Why: the packaged app loses its crash log, unattended runs can wait on a message box, and Start does nothing without FFmpeg.
-  - Evidence: read in the code, not reproduced (`_exception_handler`, `_start`).
-  - Touches: AlphaCut.py, docs/GUIDE.md, new tests
-  - Acceptance: WHEN the app crashes, the log SHALL be in `~/.alphacut`. WHEN it runs from the command line, watch folder or pipe, it SHALL exit with an error code and no dialog. WHEN FFmpeg is missing, Start SHALL say so.
-  - Complexity: S
-
 - [ ] P1 — Build the Docker images on Python 3.12 or newer (extends "Exercise Docker and non-Windows source installation")
   - Why: the pinned NumPy can't install on the Python the images use.
   - Evidence: NumPy 2.5.3 metadata requires Python 3.12 or newer. The images use 3.11 and 3.10. The build itself wasn't run.
@@ -70,13 +63,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Touches: AlphaCut.py (`get_video_info`, extraction), docs/GUIDE.md, new test
   - Acceptance: WHEN the source is PQ or HLG, the system SHALL convert it to BT.709 and say so in the log.
   - Complexity: M
-
-- [ ] P2 — Warn about an FFmpeg with known flaws
-  - Why: the user's own FFmpeg decodes untrusted video.
-  - Evidence: ffmpeg.org/security.html lists 2026 fixes in 8.0.3, 8.1.2 and 9.0.
-  - Touches: AlphaCut.py (startup check, `--runtime-info`), docs/GUIDE.md
-  - Acceptance: WHEN the found FFmpeg release is older than the fixed one in its branch, the app SHALL show one dismissible notice. Unrecognized development builds SHALL not trigger it.
-  - Complexity: S
 
 - [ ] P2 — List unstable frames and publish measured limits (extends "Test long-video mask stability on real footage")
   - Why: the jitter-risk label is a guess from one frame.
@@ -135,13 +121,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Complexity: XL
 
 ### P3
-
-- [ ] P3 — Store settings by name and write them safely
-  - Why: adding a model or format can change someone's saved choice.
-  - Evidence: read in the code. `_save_settings` stores list positions and writes the file in place.
-  - Touches: AlphaCut.py (`load_settings`, `save_settings`, presets), new tests
-  - Acceptance: WHEN the model list changes, saved choices SHALL stay the same. WHEN an old settings file is read, it SHALL be converted. An interrupted write SHALL leave the previous file intact.
-  - Complexity: S
 
 - [ ] P3 — Add a Copy diagnostics button
   - Why: the tracker is empty, so the first reports should arrive with useful facts.

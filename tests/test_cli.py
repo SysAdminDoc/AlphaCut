@@ -62,7 +62,7 @@ def _run_alphacut_cli(*args):
         [sys.executable, _ALPHACUT, *args],
         cwd=_REPO_ROOT,
         capture_output=True,
-        text=True,
+        encoding='utf-8',
         timeout=60,
     )
 
@@ -253,3 +253,14 @@ def test_quality_range():
     assert args.quality == 0
     args = parser.parse_args(['-q', '100'])
     assert args.quality == 100
+
+
+@pytest.mark.parametrize('extra', [[], ['--json']])
+def test_file_names_in_any_language_survive_redirected_output(tmp_path, extra):
+    source = tmp_path / '日本語 café.png'
+    source.write_bytes(b'not a real png')
+    proc = _run_alphacut_cli('-i', str(source), '-o', str(tmp_path / 'Ω.png'), *extra)
+    assert proc.returncode == 1 and 'Traceback' not in proc.stderr
+    assert source.name in proc.stdout + proc.stderr
+    if extra:
+        assert all(json.loads(line) for line in proc.stdout.splitlines())
