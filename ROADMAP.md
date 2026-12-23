@@ -64,13 +64,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Acceptance: WHEN a model's strongest response is below a per-model floor, the system SHALL write an empty mask. Frames with a clear subject SHALL be unchanged.
   - Complexity: S
 
-- [ ] P2 — Make half precision work or remove the switch
-  - Why: it does nothing today.
-  - Evidence: reproduced. The model rejects float16 input and every frame falls back.
-  - Touches: AlphaCut.py, models.json, docs/GUIDE.md
-  - Acceptance: WHEN half precision is on, the system SHALL load a real fp16 file and run it, or the option SHALL not exist.
-  - Complexity: S
-
 - [ ] P2 — Convert or flag HDR video
   - Why: HDR phone footage exports with wrong colors and no warning.
   - Evidence: reproduced. BT.2020 and PQ tags are dropped.

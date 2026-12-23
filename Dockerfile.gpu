@@ -1,24 +1,21 @@
-FROM nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04
+# CUDA and cuDNN come from the Python packages, so a plain base image is enough.
+FROM python:3.13-slim
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-        ffmpeg \
-        python3 \
-        python3-pip \
-        python3-venv && \
+    apt-get install -y --no-install-recommends ffmpeg && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 COPY requirements-cli-cuda.txt .
-RUN pip3 install --no-cache-dir -r requirements-cli-cuda.txt
+RUN pip install --no-cache-dir -r requirements-cli-cuda.txt
 
 COPY AlphaCut.py models.json locale_template.json ./
 
 RUN mkdir -p /watch /output
 VOLUME ["/watch", "/output"]
 
-ENTRYPOINT ["python3", "AlphaCut.py"]
+ENTRYPOINT ["python", "AlphaCut.py"]

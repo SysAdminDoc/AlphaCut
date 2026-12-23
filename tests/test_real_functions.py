@@ -738,7 +738,6 @@ class TestWatchFolderMode:
             'spill_strength': 22,
             'spill_color_index': 2,
             'bg_color': [0, 255, 0],
-            'fp16': 'yes',
         })
 
         assert options['model'] == 'BiRefNet-general (Best)'
@@ -751,7 +750,6 @@ class TestWatchFolderMode:
         assert options['spill'] == 22
         assert options['spill_color'] == 'red'
         assert options['bg_color'] == '0,255,0'
-        assert options['fp16'] is True
 
     def test_watch_folder_parser_and_main_dispatch_are_wired(self):
         source = _read_source()

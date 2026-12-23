@@ -15,7 +15,7 @@ multiprocessing.freeze_support()
 
 __version__ = "1.6.14"
 
-import sys, os, subprocess, shutil, json, tempfile, time, traceback, glob, argparse, hashlib
+import sys, os, re, subprocess, shutil, json, tempfile, time, traceback, glob, argparse, hashlib, functools
 import threading, queue
 import urllib.request, urllib.error
 from collections import deque
@@ -92,16 +92,56 @@ ACCELERATOR_INSTALL_PROFILES = {
 }
 
 
-def _cuda_runtime_available():
+@functools.lru_cache(maxsize=1)
+def _cuda_problem():
+    """Return why the installed CUDA package can't run here, or '' when its libraries load."""
+    import contextlib, ctypes, io
+    import onnxruntime
     try:
-        import ctypes
+        from onnxruntime.capi.build_and_package_info import cuda_version
+        major = int(str(cuda_version).split('.')[0])
+    except (ImportError, ValueError):
+        major = 12
+    if hasattr(onnxruntime, 'preload_dlls'):
+        # Finds the NVIDIA packages the CUDA profile installs. It prints about each file it can't find.
+        with contextlib.redirect_stdout(io.StringIO()):
+            onnxruntime.preload_dlls()
+    try:
         if sys.platform == 'win32':
-            ctypes.WinDLL('cublasLt64_12.dll')
+            ctypes.WinDLL(f'cublasLt64_{major}.dll')
         else:
-            ctypes.CDLL('libcublasLt.so.12')
-        return True
-    except (OSError, Exception):
-        return False
+            ctypes.CDLL(f'libcublasLt.so.{major}')
+        return ''
+    except OSError as error:
+        return (f'CUDA is installed but its CUDA {major} libraries could not load ({error}). Reinstall requirements-cuda.txt '
+                'or requirements-cli-cuda.txt and update the NVIDIA driver.')
+
+
+def _file_version(path):
+    """Return a Windows file's version as four numbers, or zeros when it has none."""
+    import ctypes, struct
+    api = ctypes.WinDLL('version')
+    size = api.GetFileVersionInfoSizeW(path, None)
+    data = ctypes.create_string_buffer(max(size, 1))
+    block, length = ctypes.c_void_p(), ctypes.c_uint()
+    if not (size and api.GetFileVersionInfoW(path, 0, size, data)
+            and api.VerQueryValueW(data, '\\', ctypes.byref(block), ctypes.byref(length))):
+        return (0, 0, 0, 0)
+    high, low = struct.unpack_from('<2I', ctypes.string_at(block, length.value), 8)
+    return (high >> 16, high & 0xFFFF, low >> 16, low & 0xFFFF)
+
+
+@functools.lru_cache(maxsize=1)
+def _directml_problem():
+    """Return why DirectML can't run here, or ''. Loading one that's too old ends the program, so check first."""
+    import onnxruntime
+    if os.path.isfile(os.path.join(os.path.dirname(onnxruntime.__file__), 'capi', 'DirectML.dll')):
+        return ''  # the DirectML profile brings its own copy
+    version = _file_version(os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'DirectML.dll'))
+    if version >= (1, 15):
+        return ''
+    return (f"The graphics card can't be used because this Windows has DirectML {'.'.join(map(str, version[:3]))} and "
+            "AlphaCut needs 1.15. Install the latest Windows 11 updates.")
 
 
 def _runtime_diagnostics(available_providers=None, ort_version=None, platform_name=None):
@@ -112,15 +152,20 @@ def _runtime_diagnostics(available_providers=None, ort_version=None, platform_na
     notes = []
 
     if 'CUDAExecutionProvider' in providers:
-        if _cuda_runtime_available():
-            active.append('CUDA')
+        problem = _cuda_problem()
+        if problem:
+            notes.append(problem)
         else:
-            notes.append('CUDA provider package is installed, but CUDA 12/cuDNN runtime libraries are not loadable.')
+            active.append('CUDA')
     else:
-        notes.append('CUDA unavailable: install requirements-cuda.txt or requirements-cli-cuda.txt, plus NVIDIA CUDA 12 and cuDNN 9.')
+        notes.append('CUDA unavailable: install requirements-cuda.txt or requirements-cli-cuda.txt on a PC with an NVIDIA GPU.')
 
     if 'DmlExecutionProvider' in providers:
-        active.append('DirectML')
+        problem = _directml_problem()
+        if problem:
+            notes.append(problem)
+        else:
+            active.append('DirectML')
     elif platform_name == 'win32':
         notes.append('DirectML unavailable: install requirements-directml.txt or requirements-cli-directml.txt on Windows.')
 
@@ -865,7 +910,6 @@ def _watch_preset_to_cli_options(preset):
     bool_keys = {
         'invert': 'invert',
         'invert_mask': 'invert',
-        'fp16': 'fp16',
         'allow_large_animation': 'allow_large_animation',
         'chroma_key': 'chroma_key',
         'overwrite': 'overwrite',
@@ -944,7 +988,6 @@ def _watch_build_cli_args(args, input_path, output_dir, preset_options):
         audio=bool(audio),
         overwrite=options.get('overwrite', args.overwrite),
         gpu_device=options.get('gpu_device', args.gpu_device),
-        fp16=options.get('fp16', args.fp16),
         allow_large_animation=options.get('allow_large_animation', args.allow_large_animation),
         chroma_key=options.get('chroma_key', args.chroma_key),
         pipe=False,
@@ -1087,28 +1130,68 @@ def _rgba_to_gif_frame(rgba_img):
     return frame
 
 
+def _first_line(error, limit=200):
+    lines = str(error).strip().splitlines()
+    return (lines[0] if lines else type(error).__name__)[:limit]
+
+
 class AlphaCutEngine:
-    def __init__(self, model_key, log_fn=None, gpu_device=-1, fp16=False):
+    device = 'CPU'  # what runs the model, for the status line
+
+    def __init__(self, model_key, log_fn=None, gpu_device=-1):
         self.config = MODELS[model_key]; self.model_key = model_key
         self.log = log_fn or print; self.session = None
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
-        self.fp16 = fp16
         self._mask_buffer = deque(maxlen=9)
 
     def load(self):
-        path = self._ensure_model()
+        self._path = self._ensure_model()
         self.log(f"Loading ONNX model: {self.config['file']}")
+        available = ort.get_available_providers()
+        for provider, problem in (('CUDAExecutionProvider', _cuda_problem), ('DmlExecutionProvider', _directml_problem)):
+            if provider in available and problem():
+                self.log(f"WARNING: {problem()}")
+        wanted = self._detect_providers(self.gpu_device)
+        problem = ''
+        try:
+            self._open_session(wanted)
+        except Exception as error:
+            if wanted == ['CPUExecutionProvider']:
+                raise
+            problem = _first_line(error)
+            self._open_session(['CPUExecutionProvider'])
+        first = wanted[0][0] if isinstance(wanted[0], tuple) else wanted[0]
+        active = self.session.get_providers()
+        if first not in active:
+            # ONNX Runtime drops a provider it can't start without raising an error.
+            self.log(f"WARNING: {first} could not start, so the processor does the work. "
+                     f"{problem or 'Check the graphics driver and the GPU number.'}")
+        gpu = active[0] != 'CPUExecutionProvider'
+        device_label = "auto" if self.gpu_device < 0 else str(self.gpu_device)
+        self.log(f"Model loaded | {'GPU' if gpu else 'CPU'} ({', '.join(active)}) | device={device_label}")
+
+    def _open_session(self, providers):
         ort.set_default_logger_severity(3)
         opts = ort.SessionOptions()
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        providers = self._detect_providers(self.gpu_device)
-        self.session = ort.InferenceSession(path, sess_options=opts, providers=providers)
-        active = self.session.get_providers()
-        self._use_fp16 = self.fp16 and any(p != 'CPUExecutionProvider' for p in active)
-        gpu = any(p != 'CPUExecutionProvider' for p in active)
-        device_label = "auto" if self.gpu_device < 0 else str(self.gpu_device)
-        prec = " | FP16" if self._use_fp16 else ""
-        self.log(f"Model loaded | {'GPU' if gpu else 'CPU'} ({', '.join(active)}) | device={device_label}{prec}")
+        self.session = None  # frees the graphics memory before the next session opens
+        # Its own fallback prints to standard output, which would break --json and --pipe.
+        self.session = ort.InferenceSession(self._path, sess_options=opts, providers=providers, enable_fallback=0)
+        self.device = {'CUDAExecutionProvider': 'CUDA', 'DmlExecutionProvider': 'DirectML',
+                       'CoreMLExecutionProvider': 'CoreML'}.get(self.session.get_providers()[0], 'CPU')
+
+    def _run(self, tensor):
+        """Run the model. When the graphics card fails partway, the processor finishes the job."""
+        name = self.session.get_inputs()[0].name
+        try:
+            return self.session.run(None, {name: tensor})
+        except Exception as error:
+            if self.session.get_providers() == ['CPUExecutionProvider']:
+                raise
+            reason = _first_line(error)
+        self.log(f"WARNING: The graphics card stopped working on this job, so the processor finishes it. {reason}")
+        self._open_session(['CPUExecutionProvider'])
+        return self.session.run(None, {name: tensor})
 
     def reset_temporal(self): self._mask_buffer.clear()
 
@@ -1120,12 +1203,12 @@ class AlphaCutEngine:
     def _detect_providers(gpu_device=-1):
         providers = []; available = ort.get_available_providers()
         if 'CUDAExecutionProvider' in available:
-            if _cuda_runtime_available():
+            if not _cuda_problem():
                 if gpu_device >= 0:
                     providers.append(('CUDAExecutionProvider', {'device_id': str(gpu_device)}))
                 else:
                     providers.append('CUDAExecutionProvider')
-        if 'DmlExecutionProvider' in available:
+        if 'DmlExecutionProvider' in available and not _directml_problem():
             if gpu_device >= 0:
                 providers.append(('DmlExecutionProvider', {'device_id': str(gpu_device)}))
             else:
@@ -1191,19 +1274,8 @@ class AlphaCutEngine:
         im = source_img.convert('RGB').resize(size_wh, Image.Resampling.LANCZOS)
         a = np.array(im, dtype=np.float32); a = a / max(np.max(a), 1e-6)
         for c in range(3): a[:,:,c] = (a[:,:,c] - mean[c]) / std[c]
-        dtype = np.float16 if self._use_fp16 else np.float32
-        tensor = np.expand_dims(a.transpose((2,0,1)), 0).astype(dtype)
-        try:
-            ort_outs = self.session.run(None, {self.session.get_inputs()[0].name: tensor})
-        except Exception as e:
-            if self._use_fp16:
-                self.log(f"FP16 inference failed ({e}), falling back to FP32")
-                tensor = tensor.astype(np.float32)
-                ort_outs = self.session.run(None, {self.session.get_inputs()[0].name: tensor})
-                self._use_fp16 = False
-            else:
-                raise
-        pred = ort_outs[0][:, 0, :, :]
+        tensor = np.expand_dims(a.transpose((2,0,1)), 0).astype(np.float32)
+        pred = self._run(tensor)[0][:, 0, :, :]
         if cfg['sigmoid']: pred = 1.0 / (1.0 + np.exp(-pred))
         ma, mi = np.max(pred), np.min(pred)
         if ma - mi > 1e-6: pred = (pred - mi) / (ma - mi)
@@ -1425,12 +1497,12 @@ class AlphaCutEngine:
 _engine_cache = {'key': None, 'engine': None}
 _engine_lock = threading.Lock()
 
-def get_engine(model_key, log_fn=None, gpu_device=-1, fp16=False):
-    cache_key = (model_key, int(gpu_device) if gpu_device is not None else -1, bool(fp16))
+def get_engine(model_key, log_fn=None, gpu_device=-1):
+    cache_key = (model_key, int(gpu_device) if gpu_device is not None else -1)
     with _engine_lock:
         if _engine_cache['key'] == cache_key and _engine_cache['engine'] is not None:
             eng = _engine_cache['engine']; eng.log = log_fn or print; return eng
-        eng = AlphaCutEngine(model_key, log_fn=log_fn, gpu_device=cache_key[1], fp16=fp16); eng.load()
+        eng = AlphaCutEngine(model_key, log_fn=log_fn, gpu_device=cache_key[1]); eng.load()
         _engine_cache['key'] = cache_key; _engine_cache['engine'] = eng; return eng
 
 
@@ -1457,11 +1529,11 @@ class ChromaKeyEngine(AlphaCutEngine):
         return mask
 
 
-def job_engine(model_key, chroma=None, log_fn=None, gpu_device=-1, fp16=False):
+def job_engine(model_key, chroma=None, log_fn=None, gpu_device=-1):
     """Return what makes the masks: a color keyer when *chroma* describes a screen, else the AI model."""
     if chroma:
         return ChromaKeyEngine(**chroma)
-    return get_engine(model_key, log_fn=log_fn, gpu_device=gpu_device, fp16=fp16)
+    return get_engine(model_key, log_fn=log_fn, gpu_device=gpu_device)
 
 
 def detect_chroma_background(video_path):
@@ -2002,7 +2074,7 @@ class ProcessingWorker(QThread):
                  edge_softness=0, mask_shift=0, temporal_smooth=0, keep_audio=True,
                  frame_skip=1, invert_mask=False, spill_strength=0, spill_color='green',
                  shadow_strength=0, bg_color=None, bg_image_path=None,
-                 quality=70, roi=None, mask_edits=None, gpu_device=-1, fp16=False,
+                 quality=70, roi=None, mask_edits=None, gpu_device=-1,
                  limit_seconds=None, allow_large_animation=False, chroma=None):
         super().__init__()
         self.input_path = input_path; self.output_path = output_path
@@ -2017,7 +2089,6 @@ class ProcessingWorker(QThread):
         self.roi = roi
         self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
-        self.fp16 = fp16
         self.limit_seconds = limit_seconds
         self.allow_large_animation = bool(allow_large_animation)
         self.chroma = chroma   # result of detect_chroma_background(), or None to use the AI model
@@ -2110,7 +2181,7 @@ class ProcessingWorker(QThread):
             'version': APP_VERSION, 'source': _file_stamp(self.input_path),
             'model': None if self.chroma else self.model_key, 'chroma': self.chroma,
             'max_res': self.max_res, 'edge': self.edge_softness, 'shift': self.mask_shift,
-            'temporal': self.temporal_smooth, 'frame_skip': self.frame_skip, 'fp16': self.fp16,
+            'temporal': self.temporal_smooth, 'frame_skip': self.frame_skip,
             'roi': self.roi, 'mask_edits': self.mask_edits,
         }
         return json.loads(json.dumps(settings, default=str))
@@ -2171,7 +2242,7 @@ class ProcessingWorker(QThread):
 
         self.status.emit("Loading AI model..." if not self.chroma else "Reading the screen color...")
         self.progress.emit(1)
-        engine = job_engine(self.model_key, self.chroma, self.log.emit, self.gpu_device, self.fp16)
+        engine = job_engine(self.model_key, self.chroma, self.log.emit, self.gpu_device)
         engine.reset_temporal()
         self.progress.emit(5)
 
@@ -2225,7 +2296,8 @@ class ProcessingWorker(QThread):
                 if made > 3:
                     speed = made / max(time.time() - started, 0.001)
                     skip_tag = f" [skip {self.frame_skip}x]" if self.frame_skip > 1 else ""
-                    self.status.emit(f"Frame {total}/{expected} | {speed:.1f} fps{skip_tag} | ETA {_ftime((expected - total) / speed)}")
+                    self.status.emit(f"Frame {total}/{expected} | {speed:.1f} fps on {engine.device}{skip_tag} | "
+                                     f"ETA {_ftime((expected - total) / speed)}")
                 if _HAS_QT and index % preview_every == 0:
                     self.preview.emit(pil_to_qimage(self._render(img, mask)))
                 if index % 50 == 0:
@@ -2408,8 +2480,7 @@ class BatchWorker(QThread):
                     bg_image_path=job.get('bg_image_path'),
                     roi=job.get('roi'),
                     mask_edits=job.get('mask_edits'),
-                    gpu_device=job.get('gpu_device', -1),
-                    fp16=job.get('fp16', False))
+                    gpu_device=job.get('gpu_device', -1))
             else:
                 worker = ProcessingWorker(
                     job['input'], job['output'], job['model_key'], job['format'],
@@ -2425,7 +2496,6 @@ class BatchWorker(QThread):
                     roi=job.get('roi'),
                     mask_edits=job.get('mask_edits'),
                     gpu_device=job.get('gpu_device', -1),
-                    fp16=job.get('fp16', False),
                     allow_large_animation=job.get('allow_large_animation', False))
 
             worker_errors = []
@@ -2520,7 +2590,7 @@ class PreviewFrameWorker(QThread):
     def __init__(self, input_path, model_key, max_res, edge_softness=0, mask_shift=0, seek_pct=0.1,
                  invert_mask=False, spill_strength=0, spill_color='green',
                  shadow_strength=0, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
-                 gpu_device=-1, fp16=False, chroma=None):
+                 gpu_device=-1, chroma=None):
         super().__init__()
         self.chroma = chroma
         self.input_path = input_path; self.model_key = model_key
@@ -2532,7 +2602,6 @@ class PreviewFrameWorker(QThread):
         self.roi = roi
         self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
-        self.fp16 = fp16
         self._cancelled = False
 
     def cancel(self):
@@ -2563,7 +2632,7 @@ class PreviewFrameWorker(QThread):
                 img = Image.open(tmp)
             self.status.emit("Running AI model..." if not self.chroma else "Keying the screen...")
             engine = job_engine(self.model_key, self.chroma, lambda m: self.status.emit(m),
-                                self.gpu_device, self.fp16)
+                                self.gpu_device)
 
             # Full compositing pipeline (mirrors ProcessingWorker)
             mask = engine.predict_mask(img, self.roi)
@@ -2602,7 +2671,7 @@ class ImageProcessWorker(QThread):
                  edge_softness=0, mask_shift=0, invert_mask=False,
                  spill_strength=0, spill_color='green', shadow_strength=0,
                  bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
-                 gpu_device=-1, fp16=False):
+                 gpu_device=-1):
         super().__init__()
         self.input_path = input_path; self.output_path = output_path
         self.model_key = model_key; self.max_res = max_res
@@ -2612,7 +2681,6 @@ class ImageProcessWorker(QThread):
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.roi = roi; self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
-        self.fp16 = fp16
         self._cancelled = False
 
     def cancel(self):
@@ -2634,7 +2702,7 @@ class ImageProcessWorker(QThread):
             self.status.emit("Loading AI model...")
             self.progress.emit(20)
             engine = get_engine(self.model_key, log_fn=self.log.emit,
-                                gpu_device=self.gpu_device, fp16=self.fp16)
+                                gpu_device=self.gpu_device)
             if self._cancelled:
                 return
             self.status.emit("Removing background...")
@@ -2682,11 +2750,11 @@ class BenchmarkWorker(QThread):
     def __init__(self, input_path, model_key, max_res, edge_softness=0, mask_shift=0,
                  invert_mask=False, spill_strength=0, spill_color='green',
                  shadow_strength=0, bg_color=None, bg_image_path=None, roi=None, mask_edits=None,
-                 gpu_device=-1, fp16=False):
+                 gpu_device=-1):
         super().__init__()
         self.input_path = input_path; self.model_key = model_key
         self.max_res = max_res; self.edge_softness = edge_softness
-        self.mask_shift = mask_shift; self.fp16 = fp16
+        self.mask_shift = mask_shift
         self.invert_mask = invert_mask; self.spill_strength = spill_strength
         self.spill_color = spill_color; self.shadow_strength = shadow_strength
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
@@ -2727,7 +2795,7 @@ class BenchmarkWorker(QThread):
 
             self.status.emit(_trf("status.benchmark_processing", "Benchmark: running AI + compositing on {count} frames...", count=len(frames)))
             engine = get_engine(self.model_key, log_fn=lambda m: self.status.emit(m),
-                                gpu_device=self.gpu_device, fp16=self.fp16)
+                                gpu_device=self.gpu_device)
 
             t0 = time.time()
             for fpath in frames:
@@ -2774,7 +2842,7 @@ class QuickPreviewWorker(QThread):
                  edge_softness=0, mask_shift=0, temporal_smooth=0, keep_audio=False,
                  frame_skip=1, invert_mask=False, spill_strength=0, spill_color='green',
                  shadow_strength=0, bg_color=None, bg_image_path=None, quality=70,
-                 roi=None, mask_edits=None, gpu_device=-1, fp16=False, duration=10, chroma=None):
+                 roi=None, mask_edits=None, gpu_device=-1, duration=10, chroma=None):
         super().__init__()
         self.input_path = input_path; self.output_path = output_path
         self.model_key = model_key; self.output_format = output_format
@@ -2786,7 +2854,7 @@ class QuickPreviewWorker(QThread):
         self.bg_color = bg_color; self.bg_image_path = bg_image_path
         self.quality = quality; self.roi = roi; self.mask_edits = mask_edits or []
         self.gpu_device = int(gpu_device) if gpu_device is not None else -1
-        self.fp16 = fp16; self.duration = duration
+        self.duration = duration
         self.chroma = chroma
         self._cancelled = False
         self._worker = None
@@ -2809,8 +2877,7 @@ class QuickPreviewWorker(QThread):
                 spill_strength=self.spill_strength, spill_color=self.spill_color,
                 shadow_strength=self.shadow_strength, bg_color=self.bg_color,
                 bg_image_path=self.bg_image_path, quality=self.quality,
-                roi=self.roi, mask_edits=self.mask_edits, gpu_device=self.gpu_device,
-                fp16=self.fp16, limit_seconds=self.duration, chroma=self.chroma)
+                roi=self.roi, mask_edits=self.mask_edits, gpu_device=self.gpu_device, limit_seconds=self.duration, chroma=self.chroma)
             self._worker = worker
             if self._cancelled: return
             worker.progress.connect(self.progress.emit)
@@ -4138,8 +4205,7 @@ class AlphaCutWindow(QMainWindow):
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
             spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
-            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(),
-            fp16=self.chk_fp16.isChecked())
+            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value())
         self._benchmark_worker.status.connect(lambda s: self.lbl_status.setText(s))
         self._benchmark_worker.result.connect(self._benchmark_done)
         self._benchmark_worker.error.connect(self._benchmark_err)
@@ -4615,8 +4681,7 @@ class AlphaCutWindow(QMainWindow):
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
             spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
-            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(),
-            fp16=self.chk_fp16.isChecked(), chroma=self._active_chroma())
+            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(), chroma=self._active_chroma())
         self._preview_worker.status.connect(lambda s: self.lbl_status.setText(s))
         self._preview_worker.result.connect(self._preview_done)
         self._preview_worker.error.connect(self._preview_err)
@@ -4679,8 +4744,7 @@ class AlphaCutWindow(QMainWindow):
             spill_strength=comp['spill_strength'], spill_color=comp['spill_color'],
             shadow_strength=comp['shadow_strength'], bg_color=comp['bg_color'],
             bg_image_path=comp['bg_image_path'], quality=self.sl_quality.value(),
-            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(),
-            fp16=self.chk_fp16.isChecked(), duration=10,
+            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(), duration=10,
             chroma=self._active_chroma() if preview_path == self._input_path else None)
         self._quick_preview_worker.progress.connect(self.progress_bar.setValue)
         self._quick_preview_worker.status.connect(self.lbl_status.setText)
@@ -4808,7 +4872,7 @@ class AlphaCutWindow(QMainWindow):
             spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
             quality=self.sl_quality.value(), roi=roi, mask_edits=mask_edits,
-            gpu_device=self.spin_gpu.value(), fp16=self.chk_fp16.isChecked(),
+            gpu_device=self.spin_gpu.value(),
             chroma=self._active_chroma())
         self._worker.progress.connect(self.progress_bar.setValue)
         self._worker.progress.connect(self._update_tray_progress)
@@ -4835,8 +4899,7 @@ class AlphaCutWindow(QMainWindow):
             invert_mask=comp['invert_mask'], spill_strength=comp['spill_strength'],
             spill_color=comp['spill_color'], shadow_strength=comp['shadow_strength'],
             bg_color=comp['bg_color'], bg_image_path=comp['bg_image_path'],
-            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value(),
-            fp16=self.chk_fp16.isChecked())
+            roi=roi, mask_edits=mask_edits, gpu_device=self.spin_gpu.value())
         self._worker.progress.connect(self.progress_bar.setValue)
         self._worker.progress.connect(self._update_tray_progress)
         self._worker.status.connect(self.lbl_status.setText)
@@ -4866,7 +4929,7 @@ class AlphaCutWindow(QMainWindow):
                          'audio': self.chk_audio.isChecked(), 'frame_skip': self.sl_frame_skip.value(),
                          'quality': self.sl_quality.value(),
                          'roi': roi, 'mask_edits': mask_edits,
-                         'gpu_device': self.spin_gpu.value(), 'fp16': self.chk_fp16.isChecked(),
+                         'gpu_device': self.spin_gpu.value(),
                          **comp})
         self._begin_processing()
         self._batch_start_time = time.time()
@@ -4982,7 +5045,7 @@ def _cli_process_image(inp, out, model_key, args, bg_color, log_fn=print):
             ratio = args.max_res / max(w, h)
             img = img.resize((int(w * ratio), int(h * ratio)), Image.Resampling.LANCZOS)
             log_fn(f"  Scaled to {img.size[0]}x{img.size[1]}")
-        engine = get_engine(model_key, log_fn=log_fn, gpu_device=args.gpu_device, fp16=args.fp16)
+        engine = get_engine(model_key, log_fn=log_fn, gpu_device=args.gpu_device)
         mask = engine.predict_mask(img)
         if args.edge > 0 or args.shift != 0:
             mask = engine.refine_mask(mask, args.edge, args.shift, 0)
@@ -5166,7 +5229,7 @@ def run_cli(args):
             spill_strength=args.spill, spill_color=args.spill_color,
             shadow_strength=args.shadow, bg_color=bg_color,
             bg_image_path=args.bg_image, quality=args.quality,
-            gpu_device=args.gpu_device, fp16=args.fp16,
+            gpu_device=args.gpu_device,
             allow_large_animation=args.allow_large_animation, chroma=chroma_result)
         worker.log.connect(_out)
         worker.status.connect(_status)
@@ -5352,7 +5415,7 @@ def run_pipe(args):
     print(f"PIPE_HEADER: {sw} {sh} {fps}", file=sys.stderr)
 
     engine = get_engine(model_key, log_fn=lambda m: print(m, file=sys.stderr),
-                        gpu_device=args.gpu_device, fp16=args.fp16)
+                        gpu_device=args.gpu_device)
     engine.reset_temporal()
 
     cmd = [ffmpeg, '-v', 'warning', '-i', inp, '-r', str(fps), *decode_filter_args(info, args.max_res)]
@@ -5415,7 +5478,6 @@ def build_parser():
     parser.add_argument('-y', '--overwrite', action='store_true', help='Overwrite output without confirmation')
     parser.add_argument('--gpu-device', type=int, default=-1,
                         help='GPU device index for inference (-1=auto, 0=first GPU, etc.)')
-    parser.add_argument('--fp16', action='store_true', help='Use FP16 half-precision on GPU (~2x faster, minimal quality loss)')
     parser.add_argument('--allow-large-animation', action='store_true',
                         help='Allow animated WebP/GIF exports above the RAM safety estimate')
     parser.add_argument('--chroma-key', action='store_true', help='Key out a green or blue screen by color instead of using AI')

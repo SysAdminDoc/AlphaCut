@@ -7,6 +7,8 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -93,7 +95,6 @@ def test_default_args():
     assert args.model == 'u2net_human_seg'
     assert args.quality == 70
     assert args.gpu_device == -1
-    assert args.fp16 is False
     assert args.allow_large_animation is False
     assert args.runtime_info is False
     assert args.overwrite is False
@@ -150,10 +151,11 @@ def test_gpu_device_flag():
     assert args.gpu_device == 2
 
 
-def test_fp16_flag():
+def test_half_precision_option_is_gone(capsys):
     parser = _build_parser()
-    args = parser.parse_args(['--fp16'])
-    assert args.fp16 is True
+    with pytest.raises(SystemExit):
+        parser.parse_args(['--fp16'])
+    assert '--fp16' in capsys.readouterr().err
 
 
 def test_runtime_info_flag():
