@@ -13,13 +13,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
 
 ### P0
 
-- [ ] P0 — Save soft edges with their true color
-  - Why: hair and soft edges come out darker than the source, which shows as a dark fringe on any light background.
-  - Evidence: reproduced. (200,150,100) under a 50% mask is saved as (100,75,50) with alpha 128. EZ-CorridorKey #179 shows how visible a dark edge is.
-  - Touches: AlphaCut.py (seven `Image.composite` calls, `composite_on_background`), new tests
-  - Acceptance: WHEN a pixel has partial alpha, the system SHALL store the unmultiplied source color in PNG, ProRes, WebM and pipe output. WHEN the format has no alpha, it SHALL flatten so that none of the removed background shows.
-  - Complexity: M
-
 - [ ] P0 — Tag exports as BT.709 and convert with the matching matrix
   - Why: colors shift in every HD export.
   - Evidence: reproduced. 198,29,30 came back as 213,45,27 from ProRes. The ASWF encoding guide explains that an untagged encode is converted as BT.601.
@@ -148,13 +141,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Evidence: reproduced. The model rejects float16 input and every frame falls back.
   - Touches: AlphaCut.py, models.json, docs/GUIDE.md
   - Acceptance: WHEN half precision is on, the system SHALL load a real fp16 file and run it, or the option SHALL not exist.
-  - Complexity: S
-
-- [ ] P2 — Apply invert and shadow in the same order everywhere
-  - Why: the same settings can give different results in the window and on the command line.
-  - Evidence: read in the code. `_cli_process_image` inverts before shadow and the window does the reverse.
-  - Touches: AlphaCut.py (one shared function), new test
-  - Acceptance: WHEN one photo and one set of settings go through the window worker, command line and pipe, the pixels SHALL match.
   - Complexity: S
 
 - [ ] P2 — Convert or flag HDR video

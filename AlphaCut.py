@@ -199,7 +199,7 @@ _bootstrap()
 # ═══════════════════════════════════════════════════════════════════════════════
 import math
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 from scipy.ndimage import gaussian_filter, binary_erosion, binary_dilation
 import onnxruntime as ort
 _HAS_QT = False
@@ -1114,8 +1114,38 @@ class AlphaCutEngine:
         if edge_softness > 0 or mask_shift != 0 or temporal_smooth > 0:
             mask = self.refine_mask(mask, edge_softness, mask_shift, temporal_smooth)
         if matte_only: return mask.convert('RGB')
-        img = pil_img.convert('RGBA')
-        return Image.composite(img, Image.new('RGBA', img.size, 0), mask)
+        return self.cut_out(pil_img, mask)
+
+    @staticmethod
+    def cut_out(img, mask):
+        """Apply *mask* as straight alpha, so soft edges keep their own color."""
+        fg = img.convert('RGBA')
+        alpha = ImageChops.multiply(fg.getchannel('A'), mask.convert('L'))
+        fg.putalpha(alpha)
+        # Blank removed pixels, or the old background stays readable under the alpha.
+        return Image.composite(fg, Image.new('RGBA', fg.size, 0),
+                               alpha.point(lambda v: 255 if v else 0))
+
+    @classmethod
+    def render(cls, img, mask, shadow=0, invert=False, spill=0, spill_color='green',
+               bg_color=None, bg_image=None, flatten=False):
+        """Composite one frame. Returns the RGBA result and the final mask.
+
+        Every entry point uses this, so the same settings give the same pixels.
+        *flatten* fills behind the subject with black for formats without alpha."""
+        if shadow > 0:
+            mask = cls.preserve_shadows(img, mask, shadow)
+        if invert:
+            mask = cls.invert_mask(mask)
+        src = img
+        if spill > 0:
+            src = cls.suppress_spill(img, mask, spill, spill_color)
+            if 'A' in img.getbands():
+                src.putalpha(img.getchannel('A'))
+        result = cls.cut_out(src, mask)
+        if bg_color is None and bg_image is None and flatten:
+            bg_color = (0, 0, 0)
+        return cls.composite_on_background(result, bg_color=bg_color, bg_image=bg_image), mask
 
     @staticmethod
     def invert_mask(mask):
@@ -1817,6 +1847,7 @@ class ProcessingWorker(QThread):
             if self._cancelled: return
 
             matte_only = self.output_format == 'matte'
+            flatten = normalize_encoder_format(self.output_format) in ('mp4', 'hevc', 'av1')
             if self.edge_softness > 0 or self.mask_shift != 0 or self.temporal_smooth > 0:
                 self.log.emit(f"Refinement: edge={self.edge_softness} shift={self.mask_shift} temporal={self.temporal_smooth}")
 
@@ -1943,34 +1974,11 @@ class ProcessingWorker(QThread):
                 else:
                     mask = last_mask_img
 
-                # ── COMPOSITING PIPELINE ──
-                current_mask = mask.copy()
-
-                # Shadow preservation (modifies mask before compositing)
-                if self.shadow_strength > 0:
-                    current_mask = AlphaCutEngine.preserve_shadows(img, current_mask, self.shadow_strength)
-
-                # Mask inversion
-                if self.invert_mask:
-                    current_mask = AlphaCutEngine.invert_mask(current_mask)
-
+                result, current_mask = AlphaCutEngine.render(
+                    img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
+                    self.spill_color, self.bg_color, bg_image, flatten)
                 if matte_only:
                     result = current_mask.convert('RGB')
-                else:
-                    # Spill suppression (modifies foreground pixels)
-                    src = img
-                    if self.spill_strength > 0:
-                        src = AlphaCutEngine.suppress_spill(src, current_mask,
-                                                            self.spill_strength, self.spill_color)
-
-                    # Apply mask to get RGBA foreground
-                    fg = src.convert('RGBA')
-                    result = Image.composite(fg, Image.new('RGBA', fg.size, 0), current_mask)
-
-                    # Background replacement
-                    if self.bg_color is not None or bg_image is not None:
-                        result = AlphaCutEngine.composite_on_background(
-                            result, bg_color=self.bg_color, bg_image=bg_image)
 
                 save_q.put((idx, result))
                 last_result = result
@@ -2750,23 +2758,13 @@ class PreviewFrameWorker(QThread):
                 mask = engine.refine_mask(mask, self.edge_softness, self.mask_shift, 0)
             if self.mask_edits:
                 mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
-            current_mask = mask.copy()
-            if self.shadow_strength > 0:
-                current_mask = AlphaCutEngine.preserve_shadows(img, current_mask, self.shadow_strength)
-            if self.invert_mask:
-                current_mask = AlphaCutEngine.invert_mask(current_mask)
-            src = img
-            if self.spill_strength > 0:
-                src = AlphaCutEngine.suppress_spill(src, current_mask, self.spill_strength, self.spill_color)
-            fg = src.convert('RGBA')
-            result = Image.composite(fg, Image.new('RGBA', fg.size, 0), current_mask)
-            # Background replacement
             bg_image = None
             if self.bg_image_path and os.path.isfile(self.bg_image_path):
                 try: bg_image = Image.open(self.bg_image_path); bg_image.load()
                 except Exception: pass
-            if self.bg_color is not None or bg_image is not None:
-                result = AlphaCutEngine.composite_on_background(result, bg_color=self.bg_color, bg_image=bg_image)
+            result, current_mask = AlphaCutEngine.render(
+                img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
+                self.spill_color, self.bg_color, bg_image)
 
             mask_metrics = inspect_mask_quality(current_mask)
             mask_bw, mask_gray, mask_overlay = build_mask_preview_qimages(img, current_mask)
@@ -2838,25 +2836,16 @@ class ImageProcessWorker(QThread):
                 mask = engine.refine_mask(mask, self.edge_softness, self.mask_shift, 0)
             if self.mask_edits:
                 mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
-            current_mask = mask.copy()
-            if self.shadow_strength > 0:
-                current_mask = AlphaCutEngine.preserve_shadows(img, current_mask, self.shadow_strength)
-            if self.invert_mask:
-                current_mask = AlphaCutEngine.invert_mask(current_mask)
             self.progress.emit(70)
-            src = img
-            if self.spill_strength > 0:
-                src = AlphaCutEngine.suppress_spill(src, current_mask, self.spill_strength, self.spill_color)
-            fg = src.convert('RGBA')
-            result = Image.composite(fg, Image.new('RGBA', fg.size, 0), current_mask)
             bg_image = None
             if self.bg_image_path and os.path.isfile(self.bg_image_path):
                 try:
                     bg_image = Image.open(self.bg_image_path); bg_image.load()
                 except Exception:
                     pass
-            if self.bg_color is not None or bg_image is not None:
-                result = AlphaCutEngine.composite_on_background(result, bg_color=self.bg_color, bg_image=bg_image)
+            result, _ = AlphaCutEngine.render(
+                img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
+                self.spill_color, self.bg_color, bg_image)
             self.status.emit("Saving...")
             self.progress.emit(90)
             if self._cancelled:
@@ -2952,18 +2941,9 @@ class BenchmarkWorker(QThread):
                     mask = engine.refine_mask(mask, self.edge_softness, self.mask_shift, 0)
                 if self.mask_edits:
                     mask = AlphaCutEngine.apply_mask_edits(mask, self.mask_edits)
-                current_mask = mask
-                if self.shadow_strength > 0:
-                    current_mask = AlphaCutEngine.preserve_shadows(img, current_mask, self.shadow_strength)
-                if self.invert_mask:
-                    current_mask = AlphaCutEngine.invert_mask(current_mask)
-                src = img
-                if self.spill_strength > 0:
-                    src = AlphaCutEngine.suppress_spill(src, current_mask, self.spill_strength, self.spill_color)
-                fg = src.convert('RGBA')
-                result = Image.composite(fg, Image.new('RGBA', fg.size, 0), current_mask)
-                if self.bg_color is not None or bg_image is not None:
-                    AlphaCutEngine.composite_on_background(result, bg_color=self.bg_color, bg_image=bg_image)
+                AlphaCutEngine.render(
+                    img, mask, self.shadow_strength, self.invert_mask, self.spill_strength,
+                    self.spill_color, self.bg_color, bg_image)
             elapsed = time.time() - t0
 
             fps = len(frames) / max(elapsed, 0.001)
@@ -5224,21 +5204,12 @@ def _cli_process_image(inp, out, model_key, args, bg_color, log_fn=print):
         mask = engine.predict_mask(img)
         if args.edge > 0 or args.shift != 0:
             mask = engine.refine_mask(mask, args.edge, args.shift, 0)
-        if args.invert:
-            mask = AlphaCutEngine.invert_mask(mask)
-        if args.shadow > 0:
-            mask = AlphaCutEngine.preserve_shadows(img, mask, args.shadow)
-        src = img
-        if args.spill > 0:
-            src = AlphaCutEngine.suppress_spill(src, mask, args.spill, args.spill_color)
-        fg = src.convert('RGBA')
-        result = Image.composite(fg, Image.new('RGBA', fg.size, 0), mask)
         bg_image = None
         if args.bg_image and os.path.isfile(args.bg_image):
             try: bg_image = Image.open(args.bg_image); bg_image.load()
             except Exception: pass
-        if bg_color is not None or bg_image is not None:
-            result = AlphaCutEngine.composite_on_background(result, bg_color=bg_color, bg_image=bg_image)
+        result, _ = AlphaCutEngine.render(img, mask, args.shadow, args.invert, args.spill,
+                                          args.spill_color, bg_color, bg_image)
         result.save(out, 'PNG')
         if not os.path.isfile(out):
             return {"ok": False, "output": out, "error": "No output produced."}
@@ -5658,16 +5629,8 @@ def run_pipe(args):
             mask = engine.predict_mask(img)
             if args.edge > 0 or args.shift != 0 or args.temporal > 0:
                 mask = engine.refine_mask(mask, args.edge, args.shift, args.temporal)
-            if args.invert:
-                mask = AlphaCutEngine.invert_mask(mask)
-            if args.spill > 0:
-                img = AlphaCutEngine.suppress_spill(img, mask, args.spill, args.spill_color)
-            if args.shadow > 0:
-                mask = AlphaCutEngine.preserve_shadows(img, mask, args.shadow)
-            fg = img.convert('RGBA')
-            result = Image.composite(fg, Image.new('RGBA', fg.size, 0), mask)
-            if bg_color is not None or bg_image is not None:
-                result = AlphaCutEngine.composite_on_background(result, bg_color=bg_color, bg_image=bg_image)
+            result, _ = AlphaCutEngine.render(img, mask, args.shadow, args.invert, args.spill,
+                                              args.spill_color, bg_color, bg_image)
             stdout_bin.write(result.tobytes())
             frame_num += 1
             if frame_num % 30 == 0:
