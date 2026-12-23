@@ -57,25 +57,11 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
   - Acceptance: WHEN a soft edge over a known background is cleaned, its color SHALL be closer to the true foreground than without it, with alpha unchanged.
   - Complexity: M
 
-- [ ] P2 — Process folders recursively and skip finished files
-  - Why: big jobs come as folder trees and get interrupted.
-  - Evidence: Upscayl #283 (20 reactions). LocalBG does both. AlphaCut has no recursive walk.
-  - Touches: AlphaCut.py (`run_cli`, batch panel, `run_watch_folder`), docs/GUIDE.md, new tests
-  - Acceptance: WHEN a folder is given, the system SHALL keep its structure in the output, and a second run with the same settings SHALL skip finished files.
-  - Complexity: M
-
 - [ ] P2 — Add destination presets with an alpha check
   - Why: people pick a format their editor shows as black.
   - Evidence: Adobe Community 39476. Resolve 21.1 lists no VP9, AV1 or H.265 alpha export on Windows. FFmpeg's own VP9 decoder ignores alpha.
   - Touches: AlphaCut.py (format picker, export end), docs/GUIDE.md, new tests
   - Acceptance: WHEN a destination is chosen (Premiere, After Effects, Resolve, Final Cut, CapCut, OBS or web), the system SHALL select a suitable format. WHEN an alpha export finishes, it SHALL decode a frame and confirm the transparency survived.
-  - Complexity: M
-
-- [ ] P2 — Accept image sequences as input
-  - Why: renders and VFX shots arrive as numbered frames.
-  - Evidence: HandBrake #2346 (48 reactions). AlphaCut only writes sequences.
-  - Touches: AlphaCut.py (open dialog, probing, extraction, CLI), docs/GUIDE.md, new tests
-  - Acceptance: WHEN a numbered sequence and frame rate are given, the system SHALL process it as one video and name any missing frames before it starts.
   - Complexity: M
 
 - [ ] P2 — Help people coming from Unscreen and remove.bg

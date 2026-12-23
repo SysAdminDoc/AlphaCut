@@ -23,6 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 # Windows: suppress console windows from FFmpeg subprocesses
 _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == 'win32' else 0
+_FFMPEG_TIMEOUT = 120  # seconds for a quick question to FFmpeg, enough for a PC that's busy with other work
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # CRASH HANDLER
@@ -495,6 +496,75 @@ _HW_ENCODER_CACHE = None
 
 VIDEO_EXTENSIONS = {'.mp4', '.avi', '.mov', '.mkv', '.webm', '.flv', '.wmv', '.m4v', '.ts', '.mts'}
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.bmp', '.tiff', '.tif', '.webp'}
+SEQUENCE_EXTENSIONS = IMAGE_EXTENSIONS | {'.exr', '.tga'}
+_SEQUENCES = {}  # numbered frames opened as one video: name -> how FFmpeg opens them and which files they are
+
+
+def is_image(path):
+    return os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS and path not in _SEQUENCES
+
+def is_video(path):
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS or path in _SEQUENCES
+
+def source_exists(path):
+    return path in _SEQUENCES or os.path.isfile(path)
+
+def input_args(path):
+    """Return FFmpeg's arguments for opening a video file or a sequence."""
+    return _SEQUENCES[path]['args'] if path in _SEQUENCES else ['-i', path]
+
+def media_files(folder, skip=()):
+    """Return the videos and photos in *folder* and everything below it, in name order. *skip* lists folders to leave out."""
+    skip = {os.path.normcase(os.path.abspath(path)) for path in skip}
+    found = []
+    for root, folders, names in os.walk(folder):
+        folders[:] = sorted((name for name in folders if not name.startswith('.')
+                             and os.path.normcase(os.path.abspath(os.path.join(root, name))) not in skip), key=str.lower)
+        found += [os.path.join(root, name) for name in sorted(names, key=str.lower)
+                  if not name.startswith('.') and (is_image(name) or is_video(name))]
+    return found
+
+def _number_ranges(numbers, most=8):
+    """Turn [3, 7, 8, 9] into '3, 7-9'."""
+    ranges = []
+    for number in numbers:
+        if ranges and ranges[-1][1] == number - 1:
+            ranges[-1][1] = number
+        else:
+            ranges.append([number, number])
+    text = ', '.join(str(a) if a == b else f'{a}-{b}' for a, b in ranges[:most])
+    return text + (f' and {len(ranges) - most} more gaps' if len(ranges) > most else '')
+
+def open_sequence(path, fps):
+    """Open numbered frames as one video and return the name that stands for it from then on.
+
+    *path* is any one of the frames, or a folder that holds a single sequence."""
+    folder, chosen = (path, '') if os.path.isdir(path) else os.path.split(path)
+    folder = os.path.abspath(folder)
+    groups = {}
+    for name in os.listdir(folder) if os.path.isdir(folder) else ():
+        match = re.fullmatch(r'(.*?)(\d+)(\.[^.]+)', name)
+        if match and match[3].lower() in SEQUENCE_EXTENSIONS:
+            groups.setdefault((match[1], match[3]), {})[name] = match[2]
+    groups = {key: names for key, names in groups.items() if len(names) > 1 and (not chosen or chosen in names)}
+    if len(groups) != 1:
+        raise JobError(f"{path} holds {len(groups)} numbered sequences. Pick one of the frames instead." if groups else
+                       f"No numbered frames such as shot_0001.png were found for {path}.")
+    ((prefix, ext), names), = groups.items()
+    width = min(map(len, names.values()))
+    frames = sorted(int(digits) for digits in names.values() if digits == f'{int(digits):0{width}d}')
+    missing = sorted(set(range(frames[0], frames[-1] + 1)) - set(frames))
+    if missing:
+        raise JobError(f"Frames are missing from this sequence: {_number_ranges(missing)}.")
+    if not fps > 0:
+        raise JobError("A sequence needs a frame rate above 0.")
+    title = prefix.rstrip('_-. ') or os.path.basename(folder)
+    source = os.path.join(folder, f'{title} (frames {frames[0]}-{frames[-1]}){ext}')
+    pattern = os.path.join(folder, prefix).replace('%', '%%') + f'%0{width}d{ext}'
+    _SEQUENCES[source] = {
+        'args': ['-f', 'image2', '-framerate', str(fps), '-start_number', str(frames[0]), '-i', pattern],
+        'fps': fps, 'files': [os.path.join(folder, f'{prefix}{number:0{width}d}{ext}') for number in frames]}
+    return source
 WATCH_STATE_FILENAME = ".alphacut-watch-state.json"
 
 BG_COLORS = {
@@ -638,7 +708,7 @@ def _has_filter(ffmpeg, name):
     """Return whether this FFmpeg was built with a filter."""
     try:
         listing = subprocess.run([ffmpeg, '-hide_banner', '-filters'], stdin=subprocess.DEVNULL, capture_output=True,
-                                 timeout=20, creationflags=_SUBPROCESS_FLAGS).stdout.decode('utf-8', 'replace')
+                                 timeout=_FFMPEG_TIMEOUT, creationflags=_SUBPROCESS_FLAGS).stdout.decode('utf-8', 'replace')
     except (OSError, subprocess.SubprocessError):
         return False
     return any(line.split()[1:2] == [name] for line in listing.splitlines())
@@ -664,6 +734,9 @@ def source_color_filter(info):
         return (f"setparams=color_primaries={info['primaries'] or 'bt2020'}:colorspace={info['color_space'] or 'bt2020nc'},"
                 'zscale=transfer=linear:npl=203,format=gbrpf32le,zscale=primaries=bt709,'
                 'tonemap=mobius:desat=0,zscale=transfer=bt709:matrix=gbr:range=full,format=gbrp')
+    if info.get('linear'):  # EXR frames hold linear light, which would look far too dark
+        curve = 'if(lte(val/maxval,0.0031308),val*12.92,(1.055*pow(val/maxval,1/2.4)-0.055)*maxval)'
+        return f"format=gbrp16le,lutrgb=r='{curve}':g='{curve}':b='{curve}'"
     if info.get('color_space') or not info.get('is_yuv'):
         return ''
     hd = info['width'] >= 1280 or info['height'] > 576
@@ -910,22 +983,46 @@ def _watch_candidate_ready(path, pending, now, stable_seconds):
         return False
     return float(now) - float(record.get('stable_since', now)) >= max(0.0, float(stable_seconds))
 
-def _watch_supported_file(path):
-    ext = os.path.splitext(path)[1].lower()
-    return ext in VIDEO_EXTENSIONS or ext in IMAGE_EXTENSIONS
+class FolderRecord:
+    """Remembers what was exported to a folder, so a repeated or interrupted run skips what's finished."""
 
-def _watch_scan_candidates(watch_folder):
-    candidates = []
-    for entry in os.scandir(watch_folder):
-        if not entry.is_file():
-            continue
-        name = entry.name
-        lower_name = name.lower()
-        if name.startswith('.') or lower_name.endswith(('.tmp', '.part', '.crdownload')):
-            continue
-        if _watch_supported_file(entry.path):
-            candidates.append(os.path.abspath(entry.path))
-    return sorted(candidates, key=lambda p: os.path.basename(p).lower())
+    def __init__(self, folder):
+        self.folder = folder
+        self.path = os.path.join(folder, '.alphacut-finished.json')
+        self._done = _load_json(self.path, 'Finished files')
+
+    def _stamp(self, source, settings):
+        background = settings.get('bg_image') or settings.get('bg_image_path')
+        extra = _file_stamp(background) if background and os.path.isfile(background) else None
+        return json.loads(json.dumps([_file_stamp(source), settings, extra], default=str))
+
+    def _key(self, output):
+        return os.path.relpath(output, self.folder).replace(os.sep, '/')
+
+    def finished(self, source, output, settings):
+        """Return the earlier export of *source* when it's still there and nothing changed, or None."""
+        saved = self._done.get(self._key(output))
+        if not isinstance(saved, dict) or saved.get('job') != self._stamp(source, settings):
+            return None
+        made = os.path.join(self.folder, saved.get('made') or '')
+        return made if saved.get('made') and os.path.exists(made) else None
+
+    def interrupted(self, output):
+        """Return whether an earlier run started *output* and never finished it."""
+        saved = self._done.get(self._key(output))
+        return isinstance(saved, dict) and not saved.get('made')
+
+    def save(self, source, output, settings, made=None):
+        """Note a job that's about to start, or the file it *made*."""
+        self._done[self._key(output)] = {'job': self._stamp(source, settings), 'made': self._key(made) if made else None}
+        _store_json(self.path, self._done, 'Finished files')
+
+
+def _watch_scan_candidates(watch_folder, output_dir='', recursive=False):
+    if recursive:
+        return [os.path.abspath(path) for path in media_files(watch_folder, skip=[output_dir])]
+    return [entry.path for entry in sorted(os.scandir(os.path.abspath(watch_folder)), key=lambda e: e.name.lower())
+            if entry.is_file() and not entry.name.startswith('.') and (is_image(entry.path) or is_video(entry.path))]
 
 def _watch_load_state(path):
     if not path or not os.path.isfile(path):
@@ -1069,13 +1166,16 @@ def _load_watch_preset(preset_ref):
     raise ValueError(f"Watch preset not found: {preset_ref}")
 
 def _watch_output_path(input_path, output_dir, model, fmt, output_pattern):
-    ext = os.path.splitext(input_path)[1].lower()
-    output_fmt = 'png' if ext in IMAGE_EXTENSIONS else fmt
+    output_fmt = 'png' if is_image(input_path) else fmt
     generated = generate_output_name(input_path, output_pattern, model, output_fmt)
     return os.path.join(output_dir, os.path.basename(generated))
 
 def _watch_build_cli_args(args, input_path, output_dir, preset_options):
     options = dict(preset_options or {})
+    if args.recursive:
+        output_dir = os.path.join(output_dir, os.path.relpath(os.path.dirname(input_path), os.path.abspath(args.watch_folder)))
+        output_dir = os.path.normpath(output_dir)
+        os.makedirs(output_dir, exist_ok=True)
     model = options.get('model', args.model)
     fmt = options.get('format', args.format)
     output_pattern = options.get('output_pattern') or getattr(args, 'watch_output_pattern', None) or "{name}_alphacut"
@@ -1105,6 +1205,7 @@ def _watch_build_cli_args(args, input_path, output_dir, preset_options):
         allow_large_animation=options.get('allow_large_animation', args.allow_large_animation),
         chroma_key=options.get('chroma_key', args.chroma_key),
         pipe=False,
+        fps=0,
         json=args.json,
         runtime_info=False,
         watch_folder=None,
@@ -1672,7 +1773,7 @@ def detect_chroma_background(video_path):
 
     for frac in (0.25, 0.50, 0.75):
         t = duration * frac
-        cmd = [ffmpeg, '-ss', f'{t:.3f}', '-i', video_path,
+        cmd = [ffmpeg, '-ss', f'{t:.3f}', *input_args(video_path),
                '-frames:v', '1', '-vf', 'scale=100:100',
                '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
                '-loglevel', 'quiet']
@@ -1776,8 +1877,9 @@ def get_video_info(filepath):
         _log_warning("ffprobe not found; video metadata unavailable")
         return None
     try:
-        cmd = [ffprobe, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', filepath]
-        result = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=30, creationflags=_SUBPROCESS_FLAGS)
+        sequence = _SEQUENCES.get(filepath)
+        cmd = [ffprobe, '-v', 'quiet', '-print_format', 'json', '-show_format', '-show_streams', *input_args(filepath)]
+        result = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=_FFMPEG_TIMEOUT, creationflags=_SUBPROCESS_FLAGS)
         if result.returncode != 0:
             _log_warning(f"ffprobe failed for {os.path.basename(filepath)}: {(result.stderr or '')[-400:]}")
             return None
@@ -1786,19 +1888,20 @@ def get_video_info(filepath):
         audio_codecs = [s.get('codec_name', '') for s in streams if s.get('codec_type') == 'audio']
         for stream in streams:
             if stream.get('codec_type') == 'video':
-                fps = _frame_rate(stream)
-                dur = float(data.get('format', {}).get('duration', 0))
+                fps = sequence['fps'] if sequence else _frame_rate(stream)
+                dur = len(sequence['files']) / fps if sequence else float(data.get('format', {}).get('duration', 0))
                 width, height = int(stream.get('width', 0)), int(stream.get('height', 0))
                 if _is_sideways(stream):
                     width, height = height, width  # FFmpeg turns the frames upright as it decodes.
                 return {'width': width, 'height': height,
                         'fps': round(fps, 3), 'duration': dur,
-                        'total_frames': int(fps * dur) if dur > 0 else 0,
+                        'total_frames': len(sequence['files']) if sequence else int(fps * dur) if dur > 0 else 0,
                         'codec': stream.get('codec_name', 'unknown'),
                         'has_audio': bool(audio_codecs), 'audio_codecs': audio_codecs,
                         'color_space': '' if stream.get('color_space', 'unknown') == 'unknown' else stream['color_space'],
                         'primaries': '' if stream.get('color_primaries', 'unknown') == 'unknown' else stream['color_primaries'],
                         'hdr': {'smpte2084': 'PQ', 'arib-std-b67': 'HLG'}.get(stream.get('color_transfer'), ''),
+                        'linear': stream.get('color_transfer') == 'linear',
                         'is_yuv': stream.get('pix_fmt', '').startswith(('yuv', 'nv', 'p0', 'p2', 'uyvy', 'yuyv'))}
         _log_warning(f"ffprobe found no video stream in {os.path.basename(filepath)}")
     except Exception as e:
@@ -2094,7 +2197,7 @@ class FrameReader:
         cmd = [ffmpeg, '-nostdin', '-v', 'warning']
         if seconds:
             cmd += ['-t', f'{seconds:.3f}']
-        cmd += ['-i', path, '-map', '0:v:0', '-r', str(info['fps']), *decode_filter_args(info, max_res),
+        cmd += [*input_args(path), '-map', '0:v:0', '-r', str(info['fps']), *decode_filter_args(info, max_res),
                 '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                       creationflags=_SUBPROCESS_FLAGS)
@@ -2184,8 +2287,8 @@ def _save_json(path, data):
 
 
 def _file_stamp(path):
-    st = os.stat(path)
-    return [os.path.abspath(path), st.st_size, st.st_mtime_ns]
+    stats = [os.stat(name) for name in (_SEQUENCES[path]['files'] if path in _SEQUENCES else [path])]
+    return [os.path.abspath(path), sum(st.st_size for st in stats), max(st.st_mtime_ns for st in stats)]
 
 
 def _mask_path(folder, index):
@@ -2633,6 +2736,8 @@ class BatchWorker(QThread):
     log = pyqtSignal(str)
     preview = pyqtSignal(object)
 
+    record = None  # the output folder's FolderRecord. Jobs it lists as finished are skipped.
+
     def __init__(self, jobs):
         """jobs: list of dicts with keys: input, output, model_key, format, max_res, edge, shift, temporal, audio"""
         super().__init__()
@@ -2648,8 +2753,18 @@ class BatchWorker(QThread):
             self.job_started.emit(i, os.path.basename(job['input']))
             self.log.emit(f"\n{'='*40}\nBatch [{i+1}/{len(self.jobs)}]: {os.path.basename(job['input'])}")
 
-            is_image = job.get('type') == 'image'
-            if is_image:
+            settings = {key: value for key, value in job.items() if key not in ('input', 'output')}
+            earlier = self.record and self.record.finished(job['input'], job['output'], settings)
+            if earlier:
+                self.log.emit("Already finished with these settings, so it's skipped.")
+                self.job_finished.emit(i, earlier)
+                completed += 1
+                continue
+            if self.record:
+                self.record.save(job['input'], job['output'], settings)
+
+            image_job = job.get('type') == 'image'
+            if image_job:
                 worker = ImageProcessWorker(
                     job['input'], job['output'], job['model_key'], job['max_res'],
                     edge_softness=job['edge'], mask_shift=job['shift'],
@@ -2699,13 +2814,15 @@ class BatchWorker(QThread):
 
             # Run synchronously (we're already on a thread)
             try:
-                worker.run() if is_image else worker._process()
+                worker.run() if image_job else worker._process()
                 if self._cancelled:
                     self.job_error.emit(i, "Cancelled")
                 else:
                     if worker_errors:
                         self.job_error.emit(i, worker_errors[-1])
                     elif finished_paths:
+                        if self.record:
+                            self.record.save(job['input'], job['output'], settings, finished_paths[-1])
                         self.job_finished.emit(i, finished_paths[-1])
                         completed += 1
                     else:
@@ -2738,14 +2855,14 @@ class ThumbnailLoader(QThread):
             if self._cancelled:
                 break
             try:
-                if os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS:
+                if is_image(path):
                     img = open_image(path)
                     img.thumbnail((80, 60), Image.Resampling.LANCZOS)
                     pixmap = QPixmap.fromImage(pil_to_qimage(img.convert('RGBA')))
                     if not pixmap.isNull():
                         self.thumbnail_ready.emit(row, pixmap)
                 elif ffmpeg:
-                    cmd = [ffmpeg, '-ss', '0.5', '-i', path,
+                    cmd = [ffmpeg, '-ss', '0.5', *input_args(path),
                            '-frames:v', '1', '-vf', 'scale=80:-1',
                            '-f', 'image2pipe', '-vcodec', 'png', 'pipe:1',
                            '-loglevel', 'quiet']
@@ -2791,8 +2908,7 @@ class PreviewFrameWorker(QThread):
     def run(self):
         tmp = None
         try:
-            ext = os.path.splitext(self.input_path)[1].lower()
-            if ext in IMAGE_EXTENSIONS:
+            if is_image(self.input_path):
                 img = open_image(self.input_path)
                 w, h = img.size
                 if self.max_res > 0 and max(w, h) > self.max_res:
@@ -2806,9 +2922,9 @@ class PreviewFrameWorker(QThread):
                 seek_sec = max(0, info['duration'] * self.seek_pct)
                 w, h = info['width'], info['height']
                 fd, tmp = tempfile.mkstemp(suffix='.bmp', prefix='alphacut_preview_'); os.close(fd)
-                cmd = [ffmpeg, '-ss', f'{seek_sec:.2f}', '-i', self.input_path, '-frames:v', '1', '-y',
+                cmd = [ffmpeg, '-ss', f'{seek_sec:.2f}', *input_args(self.input_path), '-frames:v', '1', '-y',
                        *decode_filter_args(info, self.max_res), tmp]
-                proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=30, creationflags=_SUBPROCESS_FLAGS)
+                proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=_FFMPEG_TIMEOUT, creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode != 0 or not os.path.isfile(tmp): self.error.emit("Failed to extract frame."); return
                 img = Image.open(tmp)
             self.status.emit("Running AI model..." if not self.chroma else "Keying the screen...")
@@ -2965,9 +3081,9 @@ class BenchmarkWorker(QThread):
             for i in range(n):
                 seek = info['duration'] * (i + 0.5) / n
                 fd, tmp = tempfile.mkstemp(suffix='.bmp', dir=tmp_dir); os.close(fd)
-                cmd = [ffmpeg, '-ss', f'{seek:.2f}', '-i', self.input_path, '-frames:v', '1', '-y',
+                cmd = [ffmpeg, '-ss', f'{seek:.2f}', *input_args(self.input_path), '-frames:v', '1', '-y',
                        *decode_filter_args(info, self.max_res), tmp]
-                proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=30,
+                proc = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace', timeout=_FFMPEG_TIMEOUT,
                                       creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode == 0 and os.path.isfile(tmp):
                     frames.append(tmp)
@@ -3118,13 +3234,13 @@ def _model_needs_download(model_key):
 # ═══════════════════════════════════════════════════════════════════════════════
 class DropZone(QLabel):
     file_dropped = pyqtSignal(str)
-    files_dropped = pyqtSignal(list)
+    files_dropped = pyqtSignal(object)
 
     def __init__(self):
         super().__init__()
         self.setAcceptDrops(True); self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumHeight(60); self._set_style(False)
-        self.setText(_tr("drop.hint", "Drop video/image file(s) here or click Browse"))
+        self.setText(_tr("drop.hint", "Drop videos, images or a folder here, or click Browse"))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAccessibleName(_tr("access.drop_zone", "Input drop zone"))
         self.setAccessibleDescription(_tr(
@@ -3138,16 +3254,12 @@ class DropZone(QLabel):
         tc = '#a855f7' if active else '#3d4455'
         self.setStyleSheet(f"QLabel {{ background-color: {bg}; border: 2px dashed {bc}; border-radius: 12px; color: {tc}; font-size: 12px; padding: 10px; }}")
 
-    @staticmethod
-    def _is_supported(ext):
-        return ext in VIDEO_EXTENSIONS or ext in IMAGE_EXTENSIONS
-
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             for url in event.mimeData().urls():
                 if url.isLocalFile():
-                    ext = os.path.splitext(url.toLocalFile())[1].lower()
-                    if self._is_supported(ext) or os.path.isdir(url.toLocalFile()):
+                    path = url.toLocalFile()
+                    if is_image(path) or is_video(path) or os.path.isdir(path):
                         event.acceptProposedAction(); self._set_style(True); return
         event.ignore()
 
@@ -3155,20 +3267,25 @@ class DropZone(QLabel):
 
     def dropEvent(self, event: QDropEvent):
         self._set_style(False)
-        paths = []
-        for url in event.mimeData().urls():
-            if url.isLocalFile():
-                p = url.toLocalFile()
-                if os.path.isdir(p):
-                    for f in sorted(os.listdir(p)):
-                        if self._is_supported(os.path.splitext(f)[1].lower()):
-                            paths.append(os.path.join(p, f))
-                elif self._is_supported(os.path.splitext(p)[1].lower()):
-                    paths.append(p)
-        if len(paths) == 1:
-            self.file_dropped.emit(paths[0])
-        elif len(paths) > 1:
-            self.files_dropped.emit(paths)
+        dropped = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        files = batch_files(dropped)
+        if len(files) == 1:
+            self.file_dropped.emit(next(iter(files)))
+        elif files:
+            self.files_dropped.emit(files)
+
+
+def batch_files(paths):
+    """Return {file: subfolder for its output} for *paths*, looking inside the folders among them."""
+    files = {}
+    for path in paths:
+        if os.path.isdir(path):
+            top = os.path.basename(os.path.abspath(path)) if len(paths) > 1 else ''
+            for name in media_files(path):
+                files[name] = os.path.normpath(os.path.join(top, os.path.relpath(os.path.dirname(name), path)))
+        elif is_image(path) or is_video(path):
+            files[path] = '.'
+    return files
 
 
 class SplitPreviewWidget(QWidget):
@@ -3967,6 +4084,10 @@ class AlphaCutWindow(QMainWindow):
         act_batch = QAction(_tr("menu.open_batch", "Open Batch..."), self)
         act_batch.setShortcut(QKeySequence("Ctrl+Shift+O"))
         act_batch.triggered.connect(self._browse_batch); file_menu.addAction(act_batch)
+        act_folder = QAction(_tr("menu.open_folder", "Open Folder..."), self)
+        act_folder.triggered.connect(self._browse_folder); file_menu.addAction(act_folder)
+        act_sequence = QAction(_tr("menu.open_sequence", "Open Image Sequence..."), self)
+        act_sequence.triggered.connect(self._browse_sequence); file_menu.addAction(act_sequence)
         file_menu.addSeparator()
         act_quit = QAction(_tr("menu.quit", "Quit"), self)
         act_quit.setShortcut(QKeySequence.StandardKey.Quit)
@@ -4657,6 +4778,26 @@ class AlphaCutWindow(QMainWindow):
             if len(paths) == 1: self._load_video(paths[0])
             else: self._load_batch(paths)
 
+    def _browse_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, _tr("dialog.select_folder", "Select a Folder of Videos and Images"))
+        if folder:
+            files = batch_files([folder])
+            self._load_video(next(iter(files))) if len(files) == 1 else self._load_batch(files)
+
+    def _browse_sequence(self):
+        exts = " ".join(f"*{e}" for e in sorted(SEQUENCE_EXTENSIONS))
+        path, _ = QFileDialog.getOpenFileName(self, _tr("dialog.select_sequence", "Select Any Frame of the Sequence"), "",
+                                              f"{_tr('dialog.frames', 'Frames')} ({exts})")
+        if not path: return
+        from PyQt6.QtWidgets import QInputDialog
+        fps, ok = QInputDialog.getDouble(self, _tr("dialog.frame_rate", "Frame Rate"),
+                                         _tr("label.frame_rate", "Frames per second:"), 24, 0.1, 1000, 3)
+        if not ok or not self._has_ffmpeg(): return
+        try:
+            self._load_video(open_sequence(path, fps))
+        except JobError as error:
+            self._toast_msg(str(error), 6000); self._log(f"ERROR: {error}")
+
     def _show_recent(self):
         recent = get_recent_files()
         if not recent: self._toast_msg(_tr("toast.no_recent_files", "No recent files")); return
@@ -4669,16 +4810,15 @@ class AlphaCutWindow(QMainWindow):
         menu.exec(self.btn_recent.mapToGlobal(self.btn_recent.rect().bottomLeft()))
 
     def _load_video(self, path):
-        if not os.path.isfile(path): return
+        if not source_exists(path): return
         self._input_path = path; self._batch_jobs = []
         self._batch_job_settings = {}
-        ext = os.path.splitext(path)[1].lower()
-        self._is_image = ext in IMAGE_EXTENSIONS
+        self._is_image = is_image(path)
         self.combo_fmt.setVisible(not self._is_image)
         self.quality_control.setVisible(not self._is_image)
         self.grp_batch.setVisible(False); self.job_table.clear_all(); self.thumb_grid.clear_all()
         self.preview.clear_mask_edits()
-        add_recent_file(path)
+        if path not in _SEQUENCES: add_recent_file(path)
         self._log(f"\nLoaded: {os.path.basename(path)}")
         self.lbl_status.setText(f"Loaded: {os.path.basename(path)}")
         self.drop_zone.setText(os.path.basename(path))
@@ -4742,8 +4882,7 @@ class AlphaCutWindow(QMainWindow):
         settings = self._batch_job_settings.get(row, {})
         model_key = settings.get('model_key') or self._model_key()
         path = self._batch_jobs[row]
-        ext = os.path.splitext(path)[1].lower()
-        if ext in IMAGE_EXTENSIONS:
+        if is_image(path):
             fmt_label = "PNG"
         else:
             fmt_label = self._format_label(settings.get('format') or self._current_format())
@@ -4774,7 +4913,7 @@ class AlphaCutWindow(QMainWindow):
         if row < 0 or row >= len(self._batch_jobs):
             return
         path = self._batch_jobs[row]
-        is_image = os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
+        image_job = is_image(path)
         current = self._batch_job_settings.get(row, {})
         dlg = QDialog(self)
         dlg.setWindowTitle(_tr("dialog.job_settings.title", "Job Settings"))
@@ -4793,8 +4932,8 @@ class AlphaCutWindow(QMainWindow):
             fmt_combo.addItem(self.combo_fmt.itemText(i), self.combo_fmt.itemData(i))
         fmt_value = current.get('format') or self._current_format()
         fmt_combo.setCurrentIndex(max(0, fmt_combo.findData(fmt_value)))
-        fmt_combo.setEnabled(not is_image)
-        if is_image:
+        fmt_combo.setEnabled(not image_job)
+        if image_job:
             fmt_combo.setToolTip(_tr("tip.image_batch_png", "Image batch jobs export transparent PNG files."))
         lay.addWidget(fmt_combo)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
@@ -4809,16 +4948,17 @@ class AlphaCutWindow(QMainWindow):
             self._toast_msg(_tr("toast.job_settings_updated", "Job settings updated"))
 
     def _load_batch(self, paths):
-        self._batch_jobs = [
-            p for p in paths
-            if os.path.isfile(p) and os.path.splitext(p)[1].lower() in (VIDEO_EXTENSIONS | IMAGE_EXTENSIONS)
-        ]
-        if not self._batch_jobs: return
+        """Queue *paths*. A dictionary also gives each file its subfolder in the output folder."""
+        jobs = [p for p in paths if os.path.isfile(p) and (is_image(p) or is_video(p))]
+        if not jobs:
+            self._toast_msg(_tr("toast.no_media", "No videos or images were found there")); return
+        self._batch_folders = dict(paths) if isinstance(paths, dict) else {}
+        self._batch_jobs = jobs
         self.combo_fmt.setVisible(True)
         self.quality_control.setVisible(True)
         self._batch_job_settings = {}
         self._input_path = self._batch_jobs[0]
-        self._is_image = os.path.splitext(self._input_path)[1].lower() in IMAGE_EXTENSIONS
+        self._is_image = is_image(self._input_path)
         self.preview.clear_mask_edits()
         # Batch-update recent files in a single read-modify-write
         s = load_settings()
@@ -4832,7 +4972,7 @@ class AlphaCutWindow(QMainWindow):
         self.thumb_grid.set_files(self._batch_jobs)
         for i, p in enumerate(self._batch_jobs):
             self.job_table.add_job(os.path.basename(p), self._batch_settings_text(i))
-        video_count = sum(1 for p in self._batch_jobs if os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS)
+        video_count = sum(1 for p in self._batch_jobs if is_video(p))
         image_count = len(self._batch_jobs) - video_count
         batch_label = f"{len(self._batch_jobs)} files queued ({video_count} video, {image_count} image)"
         self.drop_zone.setText(batch_label)
@@ -4905,7 +5045,7 @@ class AlphaCutWindow(QMainWindow):
     # ── Preview ──
     def _preview_frame(self):
         if not self._input_path: return
-        if os.path.splitext(self._input_path)[1].lower() in VIDEO_EXTENSIONS and not self._has_ffmpeg(): return
+        if is_video(self._input_path) and not self._has_ffmpeg(): return
         model_key = self._model_key()
         comp = self._get_compositing_params()
         roi, mask_edits = self._mask_controls()
@@ -4957,8 +5097,8 @@ class AlphaCutWindow(QMainWindow):
     def _preview_clip(self):
         preview_path = self._input_path
         if self._batch_jobs:
-            preview_path = next((p for p in self._batch_jobs if os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS), self._input_path)
-        if not preview_path or os.path.splitext(preview_path)[1].lower() not in VIDEO_EXTENSIONS:
+            preview_path = next((p for p in self._batch_jobs if is_video(p)), self._input_path)
+        if not preview_path or not is_video(preview_path):
             return
         if not self._has_ffmpeg(): return
         model_key = self._model_key()
@@ -5022,7 +5162,7 @@ class AlphaCutWindow(QMainWindow):
     def _start(self):
         if not self._input_path: return
         needs_ffmpeg = (
-            (self._batch_jobs and any(os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS for p in self._batch_jobs))
+            (self._batch_jobs and any(is_video(p) for p in self._batch_jobs))
             or (not self._batch_jobs and not self._is_image)
         )
         if needs_ffmpeg and not self._has_ffmpeg(): return
@@ -5140,15 +5280,18 @@ class AlphaCutWindow(QMainWindow):
         comp = self._get_compositing_params()
         roi, mask_edits = self._mask_controls()
         jobs, taken = [], {os.path.normcase(os.path.abspath(path)) for path in self._batch_jobs}
+        folders = getattr(self, '_batch_folders', {})
         for row, path in enumerate(self._batch_jobs):
             overrides = self._batch_job_settings.get(row, {})
             job_model = overrides.get('model_key') or model_key
-            is_image = os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
-            job_fmt = 'png' if is_image else (overrides.get('format') or fmt)
+            image_job = is_image(path)
+            job_fmt = 'png' if image_job else (overrides.get('format') or fmt)
             out_name = generate_output_name(path, pattern, job_model, job_fmt)
-            out_path = unique_output(os.path.join(out_dir, os.path.basename(out_name)), taken)
+            job_dir = os.path.normpath(os.path.join(out_dir, folders.get(path, '.')))
+            os.makedirs(job_dir, exist_ok=True)
+            out_path = unique_output(os.path.join(job_dir, os.path.basename(out_name)), taken)
             jobs.append({'input': path, 'output': out_path, 'model_key': job_model, 'format': job_fmt,
-                         'type': 'image' if is_image else 'video',
+                         'type': 'image' if image_job else 'video',
                          'max_res': self.spin_res.value(), 'edge': self.sl_edge.value(),
                          'shift': self.sl_shift.value(), 'temporal': self.sl_temporal.value(),
                          'audio': self.chk_audio.isChecked(), 'frame_skip': self.sl_frame_skip.value(),
@@ -5160,6 +5303,7 @@ class AlphaCutWindow(QMainWindow):
         self._batch_start_time = time.time()
         self._batch_total = len(jobs)
         self._batch_worker = BatchWorker(jobs)
+        self._batch_worker.record = FolderRecord(out_dir)
         self._batch_worker.job_started.connect(lambda i, n: self.job_table.update_status(i, "Processing..."))
         self._batch_worker.job_progress.connect(self.job_table.update_progress)
         self._batch_worker.job_progress.connect(lambda i, p: self.progress_bar.setValue(p))
@@ -5221,7 +5365,7 @@ class AlphaCutWindow(QMainWindow):
         self._toast_msg(_trf("toast.failed", "Failed: {reason}", reason=_batch_error_summary(msg)), 5000)
 
     def _reset(self):
-        has_video = bool(self._batch_jobs and any(os.path.splitext(p)[1].lower() in VIDEO_EXTENSIONS for p in self._batch_jobs))
+        has_video = bool(self._batch_jobs and any(is_video(p) for p in self._batch_jobs))
         self.btn_start.setEnabled(True); self.btn_preview.setEnabled(True)
         self.btn_quick_preview.setEnabled((not self._batch_jobs and not self._is_image) or has_video)
         self.btn_benchmark.setEnabled((not self._batch_jobs and not self._is_image) or has_video)
@@ -5317,6 +5461,7 @@ def run_cli(args):
     use_json = getattr(args, 'json', False)
     completed = 0
     failed = 0
+    skipped = 0
 
     def _out(msg):
         if use_json: _json_line({"type": "log", "message": msg})
@@ -5361,9 +5506,9 @@ def run_cli(args):
                 print(f"Failed: {failed} error(s), {completed} completed.")
             sys.exit(1)
         if use_json:
-            _json_line({"type": "complete", "processed": completed, "failed": 0})
+            _json_line({"type": "complete", "processed": completed, "failed": 0, **({"skipped": skipped} if skipped else {})})
         else:
-            print("Done.")
+            print(f"Done. {skipped} finished earlier and skipped." if skipped else "Done.")
 
     try:
         model_key = _resolve_model(args.model)
@@ -5383,35 +5528,63 @@ def run_cli(args):
         _error(str(error))
         _finish()
 
-    taken = set()
+    jobs = {}  # source -> (output, the record of the folder it belongs to)
     for inp in args.input:
-        if not os.path.isfile(inp):
+        if args.fps:
+            try:
+                inp = open_sequence(inp, args.fps)
+            except JobError as error:
+                _error(str(error), input_path=inp)
+                continue
+        if not os.path.isdir(inp):
+            jobs[inp] = args.output or generate_output_name(inp, "{name}_alphacut", model_key, 'png' if is_image(inp) else fmt), None
+            continue
+        top = os.path.abspath(inp)
+        out_dir = os.path.abspath(args.output) if args.output else top + '_alphacut'
+        if args.output and len(args.input) > 1:
+            out_dir = os.path.join(out_dir, os.path.basename(top))
+        files, record = media_files(top, skip=[out_dir]), FolderRecord(out_dir)
+        if not files:
+            _error(f"No videos or images in {inp}", input_path=inp)
+        for path in files:
+            name = generate_output_name(path, "{name}_alphacut", model_key, 'png' if is_image(path) else fmt)
+            jobs[path] = os.path.join(out_dir, os.path.relpath(name, top)), record
+
+    settings = {'model': model_key, 'bg_color': bg_color, **{name: getattr(args, name) for name in (
+        'format', 'quality', 'max_res', 'edge', 'shift', 'temporal', 'frame_skip', 'invert', 'spill', 'spill_color', 'shadow',
+        'bg_image', 'audio', 'chroma_key')}}
+    taken = set()
+    for inp, (out, record) in jobs.items():
+        if not source_exists(inp):
             _error(f"File not found: {inp}", input_path=inp)
             continue
+        if not is_image(inp) and not find_ffmpeg():
+            _error("FFmpeg not found - required for video processing.", input_path=inp)
+            continue
+        out = planned = unique_output(out, taken)
+        if record and (earlier := record.finished(inp, out, settings)):
+            skipped += 1
+            if use_json: _json_line({"type": "skipped", "input": inp, "output": earlier})
+            else: print(f"Already finished: {inp}")
+            continue
+        if os.path.exists(out) and not args.overwrite and not (record and record.interrupted(out)):
+            _error(f"Output exists: {out} (use -y to overwrite)", input_path=inp, output_path=out)
+            continue
+        if record:
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            record.save(inp, out, settings)
 
-        # Detect image input
-        ext = os.path.splitext(inp)[1].lower()
-        if ext in IMAGE_EXTENSIONS:
-            out = unique_output(args.output or os.path.splitext(inp)[0] + '_alphacut.png', taken)
-            if os.path.exists(out) and not args.overwrite:
-                _error(f"Output exists: {out} (use -y to overwrite)", input_path=inp, output_path=out)
-                continue
+        if is_image(inp):
             if use_json: _json_line({"type": "start", "input": inp, "output": out, "model": model_key})
             result = _cli_process_image(inp, out, model_key, args, bg_color, log_fn=_out)
             out = result.get("output", out)
             if result.get("ok") and os.path.isfile(out):
+                if record: record.save(inp, planned, settings, out)
                 _done(inp, out)
             else:
                 _error(result.get("error") or "No output produced.", input_path=inp, output_path=out)
             continue
 
-        if not find_ffmpeg():
-            _error("FFmpeg not found - required for video processing.", input_path=inp)
-            continue
-        out = unique_output(args.output or generate_output_name(inp, "{name}_alphacut", model_key, fmt), taken)
-        if os.path.exists(out) and not args.overwrite:
-            _error(f"Output exists: {out} (use -y to overwrite)", input_path=inp, output_path=out)
-            continue
         info = get_video_info(inp)
         if use_json:
             _json_line({"type": "start", "input": inp, "output": out, "model": model_key, "format": fmt})
@@ -5457,6 +5630,7 @@ def run_cli(args):
         if worker_errors:
             _error(worker_errors[-1], input_path=inp, output_path=out)
         elif finished_out and (os.path.isfile(finished_out) or os.path.isdir(finished_out)):
+            if record: record.save(inp, planned, settings, finished_out)
             _done(inp, finished_out)
         else:
             _error("No output produced.", input_path=inp, output_path=out)
@@ -5504,7 +5678,7 @@ def run_watch_folder(args):
 
     while True:
         now = time.monotonic()
-        candidates = _watch_scan_candidates(watch_folder)
+        candidates = _watch_scan_candidates(watch_folder, output_dir, args.recursive)
         active_candidates = 0
 
         for path in candidates:
@@ -5590,7 +5764,12 @@ def run_pipe(args):
     if len(args.input) != 1:
         print("ERROR: --pipe mode supports exactly one input file.", file=sys.stderr); sys.exit(1)
     inp = args.input[0]
-    if not os.path.isfile(inp):
+    if args.fps:
+        try:
+            inp = open_sequence(inp, args.fps)
+        except JobError as error:
+            print(f"ERROR: {error}", file=sys.stderr); sys.exit(1)
+    if not source_exists(inp):
         print(f"ERROR: File not found: {inp}", file=sys.stderr); sys.exit(1)
 
     info = get_video_info(inp)
@@ -5625,7 +5804,7 @@ def run_pipe(args):
                         gpu_device=args.gpu_device)
     engine.reset_temporal()
 
-    cmd = [ffmpeg, '-nostdin', '-v', 'error', '-i', inp, '-r', str(fps), *decode_filter_args(info, args.max_res)]
+    cmd = [ffmpeg, '-nostdin', '-v', 'error', *input_args(inp), '-r', str(fps), *decode_filter_args(info, args.max_res)]
     cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
 
     proc = _open_pipe_decoder(cmd)
@@ -5669,8 +5848,12 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog='AlphaCut', description='AI Video Background Removal',
         epilog='Run without arguments for GUI mode.')
-    parser.add_argument('--input', '-i', nargs='+', help='Input video file(s)')
-    parser.add_argument('--output', '-o', help='Output file path (single file mode)')
+    parser.add_argument('--input', '-i', nargs='+',
+                        help='Videos, images or folders. A folder is processed with everything below it, and a second run '
+                             'skips what is finished')
+    parser.add_argument('--fps', type=float, default=0,
+                        help='Read numbered images as one video at this frame rate. The input is any one frame or their folder')
+    parser.add_argument('--output', '-o', help='Output file, or output folder when the input is a folder')
     parser.add_argument('--model', '-m', default='u2net_human_seg', help='Model name (partial match)')
     parser.add_argument('--format', '-f', default='mp4', choices=list(ALL_OUTPUT_FORMAT_VALUES), help='Output format')
     parser.add_argument('--quality', '-q', type=int, default=70, help='Output quality 0-100 (0=smallest, 100=best)')
@@ -5706,6 +5889,8 @@ def build_parser():
                         help='Preset JSON path or saved GUI preset name to apply to watch-folder jobs')
     parser.add_argument('--watch-output-pattern', default='{name}_alphacut',
                         help='Output naming pattern for watch-folder jobs')
+    parser.add_argument('--recursive', action='store_true',
+                        help='With --watch-folder, include subfolders and keep their structure in the output')
     parser.add_argument('--watch-interval', type=float, default=2.0,
                         help='Seconds between watch-folder scans')
     parser.add_argument('--watch-stable-seconds', type=float, default=2.0,

@@ -63,6 +63,12 @@ Exact model names avoid ambiguous choices such as `BiRefNet`.
 # Multiple inputs, preserving each output
 .venv\Scripts\python AlphaCut.py -i one.mp4 two.mp4 -f webm --frame-skip 3
 
+# A folder with everything below it. Run it again to carry on or to pick up new files
+.venv\Scripts\python AlphaCut.py -i C:\Shoot -o C:\Shoot-cut -f prores
+
+# Numbered frames as one video
+.venv\Scripts\python AlphaCut.py -i C:\Render\shot_0001.exr --fps 24 -f prores
+
 # Separate foreground and alpha for an editor without alpha-video support
 .venv\Scripts\python AlphaCut.py -i video.mp4 -f fg_alpha -m u2net
 
@@ -73,18 +79,31 @@ Exact model names avoid ambiguous choices such as `BiRefNet`.
 .venv\Scripts\python AlphaCut.py --watch-folder C:\AlphaCut\inbox --watch-output C:\AlphaCut\out --watch-preset C:\AlphaCut\preset.json --watch-once --json
 ```
 
-Watch mode processes top-level stable media files and saves signatures in the output folder. A long-running watch retries failed jobs after the retry interval. Keep output separate from input to avoid reprocessing exported files.
+### Folders
+
+Give `-i` a folder, drop one on the window or use **File > Open Folder**. AlphaCut goes through every video and image in it, subfolders included, and builds the same folder structure in the output. The default output is a new folder next to the original with `_alphacut` added to its name. It keeps a list of finished files there (`.alphacut-finished.json`). Run the same thing again and it skips everything that's done, redoes the file it was interrupted on and picks up new or changed ones. Exports made with other settings stay as they are unless you add `-y`.
+
+### Image sequences
+
+Numbered frames such as `shot_0001.png` can be opened as one video. In the window, use **File > Open Image Sequence**, pick any frame and enter the frame rate. On the command line, add `--fps`. PNG, JPEG, TIFF, BMP, WebP, TGA and EXR work. EXR frames are converted from linear light to ordinary sRGB. If frames are missing, AlphaCut lists them and doesn't start.
+
+### Watched folders
+
+Watch mode processes stable media files in the folder itself, or in its subfolders too with `--recursive`, and saves signatures in the output folder. A long-running watch retries failed jobs after the retry interval. Keep output separate from input to avoid reprocessing exported files.
+
+### Pipes and JSON
 
 Raw pipe output is RGBA frames, not a self-describing video file. Read the dimensions and frame rate from the stderr `PIPE_HEADER`; pass those exact values to the downstream FFmpeg command. Use a binary-safe shell. Don't copy a fixed 1920x1080 example for a different source size.
 
-JSON mode writes line-delimited events. Successful inputs emit `done`; a successful run ends with `complete`. Failures return a nonzero exit code and end with `failed`. Unknown or ambiguous model names fail before processing.
+JSON mode writes line-delimited events. Successful inputs emit `done`; a successful run ends with `complete`. Files that a folder run skips emit `skipped`. Failures return a nonzero exit code and end with `failed`. Unknown or ambiguous model names fail before processing.
 
 ## CLI Reference
 
 | Flag | Default | Description |
 |---|---|---|
-| `-i`, `--input` | None | Input video/image file(s) |
-| `-o`, `--output` | Auto-named | Output path |
+| `-i`, `--input` | None | Videos, images or folders |
+| `--fps` | None | Open numbered images as one video at this frame rate |
+| `-o`, `--output` | Auto-named | Output file, or output folder when the input is a folder |
 | `-m`, `--model` | `u2net_human_seg` | Exact model name, or a unique partial match |
 | `-f`, `--format` | `mp4` | mp4, hevc, av1, prores, webm, webp_anim, gif_anim, png_seq, greenscreen, matte, fg_alpha, mp4_nvenc, hevc_nvenc, av1_nvenc, mp4_qsv, hevc_qsv |
 | `--gpu-device` | -1 (auto) | GPU device index for inference |
@@ -109,6 +128,7 @@ JSON mode writes line-delimited events. Successful inputs emit `done`; a success
 | `--watch-output` | `<watch-folder>/alphacut_out` | Output directory for watch-folder jobs |
 | `--watch-preset` | None | Preset JSON path or saved GUI preset name for watch-folder jobs |
 | `--watch-output-pattern` | `{name}_alphacut` | Output naming pattern for watch-folder jobs |
+| `--recursive` | None | Include subfolders of the watched folder and keep their structure |
 | `--watch-interval` | 2.0 | Seconds between watch-folder scans |
 | `--watch-stable-seconds` | 2.0 | Seconds a file size/mtime must remain unchanged before processing |
 | `--watch-retry-seconds` | 30.0 | Seconds before retrying a failed watch-folder job |

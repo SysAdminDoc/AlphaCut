@@ -70,7 +70,7 @@
   "dialog.select_files": "Select Files",
   "dialog.select_media": "Select Video or Image",
   "dialog.select_output_folder": "Select Output Folder",
-  "drop.hint": "Drop video/image file(s) here or click Browse",
+  "drop.hint": "Drop videos, images or a folder here, or click Browse",
   "group.batch": "BATCH QUEUE",
   "group.compositing": "COMPOSITING",
   "group.input": "INPUT",
@@ -225,5 +225,13 @@
   "toast.ffmpeg_missing": "Video needs FFmpeg, and it isn't installed. The log has the link.",
   "btn.dismiss": "Dismiss",
   "notice.ffmpeg_flawed": "FFmpeg {version} has known security flaws. Update it before you open videos from people you don't know.",
-  "notice.ffmpeg_link": "Get FFmpeg"
+  "notice.ffmpeg_link": "Get FFmpeg",
+  "menu.open_folder": "Open Folder...",
+  "menu.open_sequence": "Open Image Sequence...",
+  "dialog.select_folder": "Select a Folder of Videos and Images",
+  "dialog.select_sequence": "Select Any Frame of the Sequence",
+  "dialog.frames": "Frames",
+  "dialog.frame_rate": "Frame Rate",
+  "label.frame_rate": "Frames per second:",
+  "toast.no_media": "No videos or images were found there"
 }
