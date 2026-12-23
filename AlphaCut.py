@@ -463,6 +463,9 @@ def normalize_encoder_format(fmt):
         'hevc_qsv': 'hevc',
     }.get(fmt, fmt)
 
+# What goes behind the subject in formats that can't store transparency.
+FLATTEN_COLORS = {'mp4': (0, 0, 0), 'hevc': (0, 0, 0), 'av1': (0, 0, 0), 'greenscreen': (0, 255, 0)}
+
 _MOV_COPY_AUDIO = {'aac', 'mp3', 'alac', 'ac3', 'eac3'}
 
 def audio_codec_args(fmt, audio_codecs):
@@ -476,6 +479,76 @@ def audio_codec_args(fmt, audio_codecs):
             return ['-c:a', 'copy']
         return ['-c:a', 'pcm_s24le']
     return ['-c:a', 'aac']
+
+def video_codec_args(fmt, quality):
+    """Return (codec options, pixel format, quality note) for an encoded video format.
+
+    *quality* runs from 0 (smallest file) to 100 (best picture)."""
+    q = max(0, min(100, quality)) / 100
+    mp4 = ['-movflags', '+faststart']
+    hvc1 = [*mp4, '-tag:v', 'hvc1']
+    if fmt == 'prores':
+        bpm = int(800 + q ** 1.5 * 7200)
+        return (['-c:v', 'prores_ks', '-profile:v', '4444', '-vendor', 'apl0', '-bits_per_mb', str(bpm)],
+                'yuva444p10le', f"bits_per_mb={bpm}")
+    if fmt == 'matte':
+        return ['-c:v', 'prores_ks', '-profile:v', '0'], 'yuv422p10le', "ProRes Proxy"
+    if fmt == 'webm':
+        crf = int(45 - q * 30)
+        return (['-c:v', 'libvpx-vp9', '-crf', str(crf), '-b:v', '0', '-auto-alt-ref', '0',
+                 '-row-mt', '1', '-threads', '0'], 'yuva420p', f"CRF={crf}")
+    if fmt == 'av1':
+        crf = int(40 - q * 22)
+        return ['-c:v', 'libsvtav1', '-crf', str(crf), '-preset', '6', *mp4], 'yuv420p', f"CRF={crf}"
+    if fmt == 'greenscreen':
+        crf = int(30 - q * 16)
+        return ['-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf)], 'yuv420p', f"CRF={crf}"
+    h264 = str(int(32 - q * 18))
+    hevc = str(int(34 - q * 18))
+    table = {
+        'mp4': ['-c:v', 'libx264', '-preset', 'medium', '-crf', h264, *mp4],
+        'mp4_nvenc': ['-c:v', 'h264_nvenc', '-preset', 'p4', '-cq:v', h264, *mp4],
+        'mp4_qsv': ['-c:v', 'h264_qsv', '-global_quality', h264, *mp4],
+        'hevc': ['-c:v', 'libx265', '-preset', 'medium', '-crf', hevc, *hvc1],
+        'hevc_nvenc': ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-cq:v', hevc, *hvc1],
+        'hevc_qsv': ['-c:v', 'hevc_qsv', '-global_quality', hevc, *hvc1],
+    }
+    if fmt not in table:
+        raise ValueError(f"Unknown format: {fmt}")
+    return table[fmt], 'yuv420p', f"level={h264 if normalize_encoder_format(fmt) == 'mp4' else hevc}"
+
+
+# FFmpeg's default scaler shifts 8-bit colors by up to 5 levels.
+_SCALE_FLAGS = 'flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp'
+
+def encode_color_filter(pix_fmt):
+    """Convert RGB frames to tagged BT.709. Without this FFmpeg writes untagged BT.601."""
+    return (f'scale=out_color_matrix=bt709:out_range=tv:{_SCALE_FLAGS},format={pix_fmt},'
+            'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709')
+
+
+def source_color_filter(info):
+    """Label untagged video the way players read it: BT.709 for HD, BT.601 below that."""
+    if info.get('color_space') or not info.get('is_yuv'):
+        return ''
+    hd = info['width'] >= 1280 or info['height'] > 576
+    return f"setparams=colorspace={'bt709' if hd else 'smpte170m'}"
+
+
+def scaled_size(width, height, max_res):
+    """Return the size a frame is processed at, with *max_res* limiting the long side."""
+    if max_res <= 0 or max(width, height) <= max_res:
+        return width, height
+    ratio = max_res / max(width, height)
+    return int(width * ratio) // 2 * 2, int(height * ratio) // 2 * 2
+
+
+def decode_filter_args(info, max_res=0):
+    """Return the FFmpeg filter options for reading frames from a source video."""
+    width, height = scaled_size(info['width'], info['height'], max_res)
+    filters = [source_color_filter(info), f'scale={width}:{height}:{_SCALE_FLAGS}']
+    return ['-vf', ','.join(f for f in filters if f)]
+
 
 def detect_hardware_encoders(ffmpeg=None):
     """Return available FFmpeg hardware encoder names."""
@@ -1128,11 +1201,12 @@ class AlphaCutEngine:
 
     @classmethod
     def render(cls, img, mask, shadow=0, invert=False, spill=0, spill_color='green',
-               bg_color=None, bg_image=None, flatten=False):
+               bg_color=None, bg_image=None, flatten=None):
         """Composite one frame. Returns the RGBA result and the final mask.
 
         Every entry point uses this, so the same settings give the same pixels.
-        *flatten* fills behind the subject with black for formats without alpha."""
+        *flatten* is the color behind the subject when the format has no alpha
+        and no background was chosen."""
         if shadow > 0:
             mask = cls.preserve_shadows(img, mask, shadow)
         if invert:
@@ -1143,8 +1217,8 @@ class AlphaCutEngine:
             if 'A' in img.getbands():
                 src.putalpha(img.getchannel('A'))
         result = cls.cut_out(src, mask)
-        if bg_color is None and bg_image is None and flatten:
-            bg_color = (0, 0, 0)
+        if bg_color is None and bg_image is None:
+            bg_color = flatten
         return cls.composite_on_background(result, bg_color=bg_color, bg_image=bg_image), mask
 
     @staticmethod
@@ -1436,7 +1510,9 @@ def get_video_info(filepath):
                         'fps': round(fps, 3), 'duration': dur,
                         'total_frames': int(fps * dur) if dur > 0 else 0,
                         'codec': stream.get('codec_name', 'unknown'),
-                        'has_audio': bool(audio_codecs), 'audio_codecs': audio_codecs}
+                        'has_audio': bool(audio_codecs), 'audio_codecs': audio_codecs,
+                        'color_space': '' if stream.get('color_space', 'unknown') == 'unknown' else stream['color_space'],
+                        'is_yuv': stream.get('pix_fmt', '').startswith(('yuv', 'nv', 'p0', 'p2', 'uyvy', 'yuyv'))}
         _log_warning(f"ffprobe found no video stream in {os.path.basename(filepath)}")
     except Exception as e:
         _log_warning(f"Video metadata read failed for {os.path.basename(filepath)}: {e}")
@@ -1734,9 +1810,8 @@ class ProcessingWorker(QThread):
         self.log.emit(f"{w}x{h} @ {fps}fps | ~{info['total_frames']} frames | {info['duration']:.1f}s")
         if info.get('has_audio'):
             self.log.emit(f"Audio: {'passthrough' if self.keep_audio else 'stripped'}")
-        sw, sh = w, h
-        if self.max_res > 0 and max(w, h) > self.max_res:
-            ratio = self.max_res / max(w, h); sw = int(w * ratio) // 2 * 2; sh = int(h * ratio) // 2 * 2
+        sw, sh = scaled_size(w, h, self.max_res)
+        if (sw, sh) != (w, h):
             self.log.emit(f"Scaling to {sw}x{sh}")
         if self.frame_skip > 1:
             self.log.emit(f"Frame skip: every {self.frame_skip} frames (mask interpolation)")
@@ -1765,9 +1840,7 @@ class ProcessingWorker(QThread):
             cmd = [ffmpeg, '-v', 'warning']
             if self.limit_seconds:
                 cmd += ['-t', f"{info['duration']:.3f}"]
-            cmd += ['-i', self.input_path, '-fps_mode', 'cfr']
-            if self.max_res > 0 and max(w, h) > self.max_res:
-                cmd += ['-vf', f'scale={sw}:{sh}']
+            cmd += ['-i', self.input_path, '-fps_mode', 'cfr', *decode_filter_args(info, self.max_res)]
             frame_pattern = os.path.join(frames_in, 'frame_%06d.bmp')
             cmd.append(frame_pattern)
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -1847,7 +1920,7 @@ class ProcessingWorker(QThread):
             if self._cancelled: return
 
             matte_only = self.output_format == 'matte'
-            flatten = normalize_encoder_format(self.output_format) in ('mp4', 'hevc', 'av1')
+            flatten = FLATTEN_COLORS.get(normalize_encoder_format(self.output_format))
             if self.edge_softness > 0 or self.mask_shift != 0 or self.temporal_smooth > 0:
                 self.log.emit(f"Refinement: edge={self.edge_softness} shift={self.mask_shift} temporal={self.temporal_smooth}")
 
@@ -2088,12 +2161,12 @@ class ProcessingWorker(QThread):
                         pct = 90 + int(((i + 1) / n) * 4)
                         self.progress.emit(pct)
                         self.status.emit(f"Splitting FG+Alpha {i+1}/{n}")
-                crf = int(32 - (self.quality / 100) * 18)
+                codec_args, pix_fmt, _ = video_codec_args('mp4', q)
+                encode_args = ['-vf', encode_color_filter(pix_fmt), *codec_args]
                 fg_out = base + '_fg.mp4'
                 fg_pat = os.path.join(fg_dir, 'frame_%06d.bmp')
                 cmd_fg = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', fg_pat,
-                          '-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf), '-pix_fmt', 'yuv420p',
-                          '-movflags', '+faststart', fg_out]
+                          *encode_args, fg_out]
                 self.status.emit("Encoding foreground...")
                 proc_fg = subprocess.run(cmd_fg, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
                 if proc_fg.returncode != 0:
@@ -2102,8 +2175,7 @@ class ProcessingWorker(QThread):
                 alpha_out = base + '_alpha.mp4'
                 alpha_pat = os.path.join(alpha_dir, 'frame_%06d.bmp')
                 cmd_alpha = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', alpha_pat,
-                             '-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf), '-pix_fmt', 'yuv420p',
-                             '-movflags', '+faststart', alpha_out]
+                             *encode_args, alpha_out]
                 self.status.emit("Encoding alpha matte...")
                 proc_alpha = subprocess.run(cmd_alpha, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
                 if proc_alpha.returncode != 0:
@@ -2235,88 +2307,18 @@ class ProcessingWorker(QThread):
             self.progress.emit(100)
             return out_file
 
-        first = sorted(glob.glob(os.path.join(frames_dir, 'frame_*.tiff')))[0]
-        fi = Image.open(first); fw, fh = fi.size; fi.close()
         out_file = os.path.splitext(self.output_path)[0] + format_extension(fmt)
-        video_map = '0:v'
-
-        # Quality mapping per format:
-        # q=0 (smallest) → highest CRF / lowest bitrate
-        # q=100 (best) → lowest CRF / highest bitrate
-        if fmt == 'prores':
-            # bits_per_mb: q=0→800, q=50→2000, q=100→8000
-            bpm = int(800 + (q / 100) ** 1.5 * 7200)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat, '-c:v', 'prores_ks', '-profile:v', '4444',
-                   '-pix_fmt', 'yuva444p10le', '-vendor', 'apl0', '-bits_per_mb', str(bpm)]
-            self.log.emit(f"ProRes quality: bits_per_mb={bpm}")
-        elif fmt == 'webm':
-            # CRF: q=0→45, q=50→30, q=100→15 (lower CRF = better quality)
-            crf = int(45 - (q / 100) * 30)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat, '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p',
-                   '-crf', str(crf), '-b:v', '0', '-auto-alt-ref', '0', '-row-mt', '1', '-threads', '0']
-            self.log.emit(f"WebM quality: CRF={crf}")
-        elif fmt == 'mp4':
-            # CRF: q=0→32, q=50→23, q=100→14 (H.264, no alpha)
-            crf = int(32 - (q / 100) * 18)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf), '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart']
-            self.log.emit(f"MP4 quality: CRF={crf}")
-        elif fmt == 'mp4_nvenc':
-            cq = int(32 - (q / 100) * 18)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'h264_nvenc', '-preset', 'p4', '-cq:v', str(cq), '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart']
-            self.log.emit(f"MP4 NVENC quality: CQ={cq}")
-        elif fmt == 'mp4_qsv':
-            gq = int(32 - (q / 100) * 18)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'h264_qsv', '-global_quality', str(gq), '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart']
-            self.log.emit(f"MP4 QSV quality: global_quality={gq}")
-        elif fmt == 'greenscreen':
-            # CRF: q=0→30, q=50→23, q=100→14
-            crf = int(30 - (q / 100) * 16)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat, '-filter_complex',
-                   f"color=c=#00ff00:s={fw}x{fh}:r={fps}[bg];[bg][0:v]overlay=shortest=1[v]",
-                   '-c:v', 'libx264', '-preset', 'medium', '-crf', str(crf), '-pix_fmt', 'yuv420p']
-            video_map = '[v]'
-            self.log.emit(f"Greenscreen quality: CRF={crf}")
-        elif fmt == 'hevc':
-            # CRF: q=0→34, q=50→24, q=100→16 (H.265, no alpha)
-            crf = int(34 - (q / 100) * 18)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'libx265', '-preset', 'medium', '-crf', str(crf), '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart', '-tag:v', 'hvc1']
-            self.log.emit(f"HEVC quality: CRF={crf}")
-        elif fmt == 'hevc_nvenc':
-            cq = int(34 - (q / 100) * 18)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'hevc_nvenc', '-preset', 'p4', '-cq:v', str(cq), '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart', '-tag:v', 'hvc1']
-            self.log.emit(f"HEVC NVENC quality: CQ={cq}")
-        elif fmt == 'hevc_qsv':
-            gq = int(34 - (q / 100) * 18)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'hevc_qsv', '-global_quality', str(gq), '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart', '-tag:v', 'hvc1']
-            self.log.emit(f"HEVC QSV quality: global_quality={gq}")
-        elif fmt == 'av1':
-            crf = int(40 - (q / 100) * 22)
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat,
-                   '-c:v', 'libsvtav1', '-crf', str(crf), '-preset', '6', '-pix_fmt', 'yuv420p',
-                   '-movflags', '+faststart']
-            self.log.emit(f"AV1 quality: CRF={crf}")
-        elif fmt == 'matte':
-            cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat, '-vf', 'format=gray',
-                   '-c:v', 'prores_ks', '-profile:v', '0', '-pix_fmt', 'yuv422p10le']
-        else: self.error.emit(f"Unknown format: {fmt}"); return None
-
-        cmd += ['-map', video_map]
-        if self.keep_audio and info.get('has_audio') and fmt != 'matte':
-            # Inputs must come before the output options, or FFmpeg applies those options to them.
-            after_frames = cmd.index(pat) + 1
-            cmd[after_frames:after_frames] = ['-i', self.input_path]
+        try:
+            codec_args, pix_fmt, note = video_codec_args(fmt, q)
+        except ValueError as e:
+            self.error.emit(str(e)); return None
+        self.log.emit(f"{fmt} quality: {note}")
+        cmd = [ffmpeg, '-y', '-v', 'warning', '-framerate', str(fps), '-i', pat]
+        with_audio = self.keep_audio and info.get('has_audio') and fmt != 'matte'
+        if with_audio:
+            cmd += ['-i', self.input_path]
+        cmd += ['-map', '0:v', '-vf', encode_color_filter(pix_fmt), *codec_args]
+        if with_audio:
             cmd += ['-map', '1:a', *audio_codec_args(fmt, info['audio_codecs'])]
             if total_frames > 0:
                 cmd += ['-t', f"{total_frames / fps:.6f}"]
@@ -2510,8 +2512,11 @@ class ChromaKeyWorker(QThread):
         q        = max(0, min(100, self.quality))
 
         fmt = self.fmt
-        chroma_filter = (f"chromakey=color={self.chroma_color}:"
-                         f"similarity={self.similarity:.3f}:blend={self.blend:.3f}")
+        key = [f for f in (
+            source_color_filter(info),
+            'format=yuva444p',
+            f"chromakey=color={self.chroma_color}:similarity={self.similarity:.3f}:blend={self.blend:.3f}",
+        ) if f]
 
         # Build output path with correct extension
         out = os.path.splitext(self.output_path)[0] + format_extension(fmt)
@@ -2522,92 +2527,19 @@ class ChromaKeyWorker(QThread):
             out_dir = os.path.splitext(self.output_path)[0] + '_frames'
             os.makedirs(out_dir, exist_ok=True)
             frame_pattern = os.path.join(out_dir, 'frame_%06d.png')
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', chroma_filter,
-                   '-pix_fmt', 'rgba', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   frame_pattern]
+            cmd = [ffmpeg, '-i', self.input_path, '-vf', ','.join([*key, 'format=rgba'])]
             out = out_dir
-        elif fmt == 'webm':
-            crf = int(45 - (q / 100) * 30)
-            vf  = f'{chroma_filter},format=yuva420p'
+            target = frame_pattern
+        else:
+            try:
+                codec_args, pix_fmt, _ = video_codec_args(fmt, q)
+            except ValueError as e:
+                self.error.emit(str(e)); self.finished.emit(None); return
+            key.append('alphaextract' if fmt == 'matte' else 'format=gbrap')
             cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', vf,
-                   '-c:v', 'libvpx-vp9', '-crf', str(crf), '-b:v', '0',
-                   '-auto-alt-ref', '0', '-pix_fmt', 'yuva420p', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'prores':
-            bpm = int(800 + (q / 100) ** 1.5 * 7200)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', chroma_filter,
-                   '-c:v', 'prores_ks', '-profile:v', '4444',
-                   '-vendor', 'apl0', '-pix_fmt', 'yuva444p10le',
-                   '-b:v', f'{bpm}k', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'matte':
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},lutrgb=r=0:g=0:b=0,alphaextract',
-                   '-c:v', 'prores_ks', '-profile:v', '4444', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'hevc':
-            crf = int(34 - (q / 100) * 18)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'libx265', '-preset', 'medium', '-crf', str(crf),
-                   '-movflags', '+faststart', '-tag:v', 'hvc1', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'av1':
-            crf = int(40 - (q / 100) * 22)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'libsvtav1', '-crf', str(crf), '-preset', '6',
-                   '-movflags', '+faststart', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'mp4_nvenc':
-            cq = int(32 - (q / 100) * 18)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'h264_nvenc', '-preset', 'p4', '-cq:v', str(cq),
-                   '-movflags', '+faststart', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'hevc_nvenc':
-            cq = int(34 - (q / 100) * 18)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'hevc_nvenc', '-preset', 'p4', '-cq:v', str(cq),
-                   '-movflags', '+faststart', '-tag:v', 'hvc1', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'mp4_qsv':
-            gq = int(32 - (q / 100) * 18)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'h264_qsv', '-global_quality', str(gq),
-                   '-movflags', '+faststart', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        elif fmt == 'hevc_qsv':
-            gq = int(34 - (q / 100) * 18)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'hevc_qsv', '-global_quality', str(gq),
-                   '-movflags', '+faststart', '-tag:v', 'hvc1', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
-        else:  # mp4 default
-            crf = int(32 - (q / 100) * 18)
-            cmd = [ffmpeg, '-i', self.input_path,
-                   '-vf', f'{chroma_filter},format=yuv420p',
-                   '-c:v', 'libx264', '-preset', 'fast', '-crf', str(crf),
-                   '-movflags', '+faststart', '-y',
-                   '-progress', 'pipe:1', '-nostats',
-                   out]
+                   '-vf', ','.join([*key, encode_color_filter(pix_fmt)]), *codec_args]
+            target = out
+        cmd += ['-y', '-progress', 'pipe:1', '-nostats', target]
 
         if self.keep_audio and info.get('has_audio') and fmt not in ('png_seq', 'matte'):
             cmd[-1:-1] = ['-map', '0:v:0', '-map', '0:a', *audio_codec_args(fmt, info['audio_codecs'])]
@@ -2740,11 +2672,8 @@ class PreviewFrameWorker(QThread):
                 seek_sec = max(0, info['duration'] * self.seek_pct)
                 w, h = info['width'], info['height']
                 fd, tmp = tempfile.mkstemp(suffix='.bmp', prefix='alphacut_preview_'); os.close(fd)
-                cmd = [ffmpeg, '-ss', f'{seek_sec:.2f}', '-i', self.input_path, '-frames:v', '1', '-y']
-                if self.max_res > 0 and max(w, h) > self.max_res:
-                    ratio = self.max_res / max(w, h)
-                    cmd += ['-vf', f'scale={int(w*ratio)//2*2}:{int(h*ratio)//2*2}']
-                cmd.append(tmp)
+                cmd = [ffmpeg, '-ss', f'{seek_sec:.2f}', '-i', self.input_path, '-frames:v', '1', '-y',
+                       *decode_filter_args(info, self.max_res), tmp]
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode != 0 or not os.path.isfile(tmp): self.error.emit("Failed to extract frame."); return
                 img = Image.open(tmp)
@@ -2916,11 +2845,8 @@ class BenchmarkWorker(QThread):
             for i in range(n):
                 seek = info['duration'] * (i + 0.5) / n
                 fd, tmp = tempfile.mkstemp(suffix='.bmp', dir=tmp_dir); os.close(fd)
-                cmd = [ffmpeg, '-ss', f'{seek:.2f}', '-i', self.input_path, '-frames:v', '1', '-y']
-                if self.max_res > 0 and max(w, h) > self.max_res:
-                    ratio = self.max_res / max(w, h)
-                    cmd += ['-vf', f'scale={int(w*ratio)//2*2}:{int(h*ratio)//2*2}']
-                cmd.append(tmp)
+                cmd = [ffmpeg, '-ss', f'{seek:.2f}', '-i', self.input_path, '-frames:v', '1', '-y',
+                       *decode_filter_args(info, self.max_res), tmp]
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
                                       creationflags=_SUBPROCESS_FLAGS)
                 if proc.returncode == 0 and os.path.isfile(tmp):
@@ -5575,10 +5501,7 @@ def run_pipe(args):
 
     w, h = info['width'], info['height']
     fps = info['fps']
-    sw, sh = w, h
-    if args.max_res > 0 and max(w, h) > args.max_res:
-        ratio = args.max_res / max(w, h)
-        sw = int(w * ratio) // 2 * 2; sh = int(h * ratio) // 2 * 2
+    sw, sh = scaled_size(w, h, args.max_res)
 
     try:
         model_key = _resolve_model(args.model)
@@ -5610,9 +5533,7 @@ def run_pipe(args):
                         gpu_device=args.gpu_device, fp16=args.fp16)
     engine.reset_temporal()
 
-    cmd = [ffmpeg, '-v', 'warning', '-i', inp, '-fps_mode', 'cfr']
-    if sw != w or sh != h:
-        cmd += ['-vf', f'scale={sw}:{sh}']
+    cmd = [ffmpeg, '-v', 'warning', '-i', inp, '-fps_mode', 'cfr', *decode_filter_args(info, args.max_res)]
     cmd += ['-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']
 
     proc = _open_pipe_decoder(cmd)

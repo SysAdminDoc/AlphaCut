@@ -65,7 +65,7 @@ def test_soft_edge_blends_correctly_on_a_background():
 
 def test_formats_without_alpha_flatten_on_black():
     img = Image.new('RGB', (4, 4), COLOR)
-    result, _ = AlphaCutEngine.render(img, SoftEngine().predict_mask(img), flatten=True)
+    result, _ = AlphaCutEngine.render(img, SoftEngine().predict_mask(img), flatten=(0, 0, 0))
     assert result.getpixel((3, 0)) == (0, 0, 0, 255)
     assert result.getpixel((0, 0)) == (100, 75, 50, 255)
 

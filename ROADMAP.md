@@ -13,13 +13,6 @@ Added 2026-12-22 from RESEARCH.md. "Reproduced" means the fault was seen by runn
 
 ### P0
 
-- [ ] P0 — Tag exports as BT.709 and convert with the matching matrix
-  - Why: colors shift in every HD export.
-  - Evidence: reproduced. 198,29,30 came back as 213,45,27 from ProRes. The ASWF encoding guide explains that an untagged encode is converted as BT.601.
-  - Touches: AlphaCut.py (`_encode`, extraction, chroma-key filters), new tests
-  - Acceptance: WHEN a BT.709 source is exported, the system SHALL tag primaries, transfer and matrix, and a flat swatch read back as BT.709 SHALL be within 3 levels per channel. WHEN a source is BT.601, its colors SHALL round-trip too.
-  - Complexity: M
-
 - [ ] P0 — Read FFmpeg's messages while it runs so damaged video can't hang a job
   - Why: the job stops for good with no error.
   - Evidence: reproduced. A clean clip finished in 18 seconds, and the damaged copy stopped at frame 28 of 600.
